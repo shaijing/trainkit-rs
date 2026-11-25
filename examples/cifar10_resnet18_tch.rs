@@ -11,6 +11,8 @@ use tch::nn::{self, ModuleT, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
 use tracing::info;
 
+#[path = "common/autocast.rs"]
+mod autocast;
 #[path = "common/cifar10.rs"]
 mod cifar10;
 
@@ -38,6 +40,9 @@ struct Args {
     /// Use the CUDA device at this index.
     #[arg(long)]
     cuda: Option<usize>,
+    /// Enable CUDA BF16 autocast with FP32 gradients and SGD updates.
+    #[arg(long, requires = "cuda")]
+    bf16: bool,
     /// Run one training batch and one evaluation batch.
     #[arg(long)]
     smoke: bool,
@@ -208,6 +213,7 @@ fn main() -> Result<()> {
     let epochs = if args.smoke { 1 } else { args.epochs };
     info!(
         device = ?device,
+        bf16 = args.bf16,
         epochs,
         batch_size = args.batch_size,
         learning_rate = args.lr,
@@ -237,8 +243,10 @@ fn main() -> Result<()> {
             let batch =
                 batch.map_err(|err| anyhow::anyhow!("loading Rivet training batch: {err}"))?;
             let (images, labels, count) = tch_batch(batch, device)?;
-            let logits = model.forward_t(&images, true);
-            let batch_loss = logits.cross_entropy_for_logits(&labels);
+            let logits = autocast::cuda_bf16(args.bf16, || model.forward_t(&images, true));
+            let batch_loss = logits
+                .to_kind(Kind::Float)
+                .cross_entropy_for_logits(&labels);
             let batch_loss_value = batch_loss.double_value(&[]);
             ensure!(
                 batch_loss_value.is_finite(),
@@ -274,7 +282,7 @@ fn main() -> Result<()> {
             let batch =
                 batch.map_err(|err| anyhow::anyhow!("loading Rivet evaluation batch: {err}"))?;
             let (images, labels, count) = tch_batch(batch, device)?;
-            let logits = model.forward_t(&images, false);
+            let logits = autocast::cuda_bf16(args.bf16, || model.forward_t(&images, false));
             correct += logits
                 .argmax(-1, false)
                 .eq_tensor(&labels)
