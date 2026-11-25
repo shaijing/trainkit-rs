@@ -1,7 +1,7 @@
 //! Train a CIFAR-10 ResNet-18 with Candle's SGD optimizer.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -10,22 +10,25 @@ use candle_nn::{
     Conv2d, Conv2dConfig, Func, FuncT, ModuleT, Optimizer, SGD, VarBuilder, VarMap, loss,
 };
 use clap::Parser;
-use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rivet_vision::datasets::LanceImageDataset;
+use rivet_vision::pipeline::ImagePipeline;
+use rivet_vision::sample::image::ImageBatch;
+use rivet_vision::source::ImageSource;
 use tracing::info;
 
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;
 const CLASSES: usize = 10;
-const RECORD_BYTES: usize = 1 + CHANNELS * SIDE * SIDE;
 
 #[derive(Parser)]
-#[command(about = "Train a ResNet-18 on CIFAR-10 binary batches with SGD")]
+#[command(about = "Train a ResNet-18 on a Rivet CIFAR-10 Lance dataset with SGD")]
 struct Args {
-    #[arg(
-        long,
-        default_value = "/home/lingyu/.data/pytorch/cifar-10-batches-bin"
-    )]
-    data_dir: PathBuf,
+    /// Directory containing train.lance and test.lance.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Number of Rivet data loading workers.
+    #[arg(long, default_value_t = 4)]
+    workers: usize,
     #[arg(long, default_value_t = 20)]
     epochs: usize,
     #[arg(long, default_value_t = 128)]
@@ -45,48 +48,67 @@ struct Args {
     shuffle_seed: u64,
 }
 
-struct Split {
-    images: Tensor,
-    labels: Tensor,
+fn cached_data_dir() -> Result<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("HOME").context("set HOME or pass --data-dir")?)
+        .join(".cache/rivet/datasets/derived/lance/cifar10");
+    let mut candidates = Vec::new();
+    for entry in root.read_dir().with_context(|| {
+        format!(
+            "reading {}; pass --data-dir to select a CIFAR-10 Lance dataset",
+            root.display()
+        )
+    })? {
+        let path = entry?.path();
+        if path.join("train.lance").is_dir() && path.join("test.lance").is_dir() {
+            candidates.push(path);
+        }
+    }
+    ensure!(
+        candidates.len() == 1,
+        "expected one CIFAR-10 Lance dataset in {}; pass --data-dir",
+        root.display()
+    );
+    Ok(candidates.remove(0))
 }
 
-impl Split {
-    fn load(dir: &Path, files: &[&str]) -> Result<Self> {
-        let mut images = Vec::with_capacity(files.len() * 10_000 * (RECORD_BYTES - 1));
-        let mut labels = Vec::with_capacity(files.len() * 10_000);
-        for file in files {
-            let path = dir.join(file);
-            let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+fn open_split(root: &Path, split: &str) -> Result<ImageSource> {
+    let path = root.join(format!("{split}.lance"));
+    let dataset = LanceImageDataset::open(&path, "image", "label")
+        .map_err(|err| anyhow::anyhow!("opening {}: {err}", path.display()))?;
+    let source = ImageSource::from_encoded(Arc::new(dataset));
+    ensure!(
+        !source.is_empty(),
+        "empty dataset split: {}",
+        path.display()
+    );
+    Ok(source)
+}
+
+fn candle_batch(batch: ImageBatch, device: &Device) -> Result<(Tensor, Tensor, usize)> {
+    let labels = batch.labels.to_vec::<i64>()?;
+    let count = labels.len();
+    ensure!(
+        batch.images.dims() == [count, CHANNELS, SIDE, SIDE],
+        "expected CIFAR-10 images shaped [{count}, {CHANNELS}, {SIDE}, {SIDE}], got {:?}",
+        batch.images.dims()
+    );
+    let labels = labels
+        .into_iter()
+        .map(|label| {
             ensure!(
-                data.len() == 10_000 * RECORD_BYTES,
-                "{} must contain 10,000 CIFAR-10 binary records",
-                path.display()
+                (0..CLASSES as i64).contains(&label),
+                "invalid CIFAR-10 label: {label}"
             );
-            for record in data.as_chunks::<RECORD_BYTES>().0 {
-                ensure!(
-                    usize::from(record[0]) < CLASSES,
-                    "invalid CIFAR-10 label in {}",
-                    path.display()
-                );
-                labels.push(u32::from(record[0]));
-                images.extend_from_slice(&record[1..]);
-            }
-        }
-
-        let count = labels.len();
-        Ok(Self {
-            images: Tensor::from_vec(images, (count, CHANNELS, SIDE, SIDE), &Device::Cpu)?,
-            labels: Tensor::from_vec(labels, count, &Device::Cpu)?,
+            Ok(label as u32)
         })
-    }
-
-    fn batch(&self, indices: &[u32], device: &Device) -> Result<(Tensor, Tensor)> {
-        let indices = Tensor::new(indices, &Device::Cpu)?;
-        let images = self.images.index_select(&indices, 0)?.to_device(device)?;
-        let images = (images.to_dtype(DType::F32)? / 255.)?;
-        let labels = self.labels.index_select(&indices, 0)?.to_device(device)?;
-        Ok((images, labels))
-    }
+        .collect::<Result<Vec<_>>>()?;
+    let images = Tensor::from_vec(
+        batch.images.to_vec::<u8>()?,
+        (count, CHANNELS, SIDE, SIDE),
+        device,
+    )?;
+    let images = (images.to_dtype(DType::F32)? / 255.)?;
+    Ok((images, Tensor::from_vec(labels, count, device)?, count))
 }
 
 fn conv2d_for_dtype(conv: Conv2d, dtype: DType) -> Func<'static> {
@@ -221,6 +243,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     ensure!(args.epochs > 0, "--epochs must be positive");
     ensure!(args.batch_size > 0, "--batch-size must be positive");
+    ensure!(args.workers > 0, "--workers must be positive");
     ensure!(
         args.lr.is_finite() && args.lr > 0.,
         "--lr must be finite and positive"
@@ -234,32 +257,31 @@ fn main() -> Result<()> {
         None => Device::Cpu,
     };
 
-    info!(data_dir = %args.data_dir.display(), "Loading CIFAR-10");
-    let train = Split::load(
-        &args.data_dir,
-        &[
-            "data_batch_1.bin",
-            "data_batch_2.bin",
-            "data_batch_3.bin",
-            "data_batch_4.bin",
-            "data_batch_5.bin",
-        ],
-    )?;
-    let test = Split::load(&args.data_dir, &["test_batch.bin"])?;
-    let mut train_indices: Vec<_> = (0..train.labels.dim(0)? as u32).collect();
-    let test_indices: Vec<_> = (0..test.labels.dim(0)? as u32).collect();
-    let mut rng = StdRng::seed_from_u64(args.shuffle_seed);
+    let data_dir = match &args.data_dir {
+        Some(path) => path.clone(),
+        None => cached_data_dir()?,
+    };
+    info!(data_dir = %data_dir.display(), "Opening Rivet CIFAR-10 Lance dataset");
+    let train = open_split(&data_dir, "train")?;
+    let test = open_split(&data_dir, "test")?;
+    let train_samples = train.len();
+    let test_samples = test.len();
+    let pipeline = |source| {
+        ImagePipeline::from_source(source)
+            .decode_image()
+            .pil_to_tensor()
+            .workers(args.workers)
+            .prefetch_batches(2)
+    };
+    let train = pipeline(train).shuffle(args.shuffle_seed);
+    let test = pipeline(test);
 
     let vars = VarMap::new();
     let dtype = if args.bf16 { DType::BF16 } else { DType::F32 };
     let model = resnet18(VarBuilder::from_varmap(&vars, DType::F32, &device), dtype)?;
     let mut optimizer = SGD::new(vars.all_vars(), args.lr)?;
 
-    let (epochs, batch_limit) = if args.smoke {
-        (1, 1)
-    } else {
-        (args.epochs, usize::MAX)
-    };
+    let epochs = if args.smoke { 1 } else { args.epochs };
     info!(
         device = ?device,
         compute_dtype = ?dtype,
@@ -268,28 +290,30 @@ fn main() -> Result<()> {
         learning_rate = args.lr,
         shuffle_seed = args.shuffle_seed,
         smoke = args.smoke,
-        train_samples = train_indices.len(),
-        test_samples = test_indices.len(),
+        workers = args.workers,
+        train_samples,
+        test_samples,
         "Starting training"
     );
 
-    let train_batches = train_indices
-        .len()
-        .div_ceil(args.batch_size)
-        .min(batch_limit);
     let training_start = Instant::now();
     for epoch in 1..=epochs {
         let epoch_start = Instant::now();
         info!(epoch, epochs, "Starting epoch");
-        train_indices.shuffle(&mut rng);
+        let mut train_loader = train.clone().epoch((epoch - 1) as u64);
+        if args.smoke {
+            train_loader = train_loader.take(args.batch_size);
+        }
+        let mut train_loader = train_loader
+            .batch(args.batch_size, false)
+            .compile()
+            .map_err(|err| anyhow::anyhow!("building Rivet training loader: {err}"))?;
         let mut loss_sum = 0.;
         let mut trained = 0;
-        for (batch_index, indices) in train_indices
-            .chunks(args.batch_size)
-            .take(batch_limit)
-            .enumerate()
-        {
-            let (images, labels) = train.batch(indices, &device)?;
+        for batch in train_loader.iter() {
+            let batch =
+                batch.map_err(|err| anyhow::anyhow!("loading Rivet training batch: {err}"))?;
+            let (images, labels, count) = candle_batch(batch, &device)?;
             let logits = model.forward_t(&images, true)?.to_dtype(DType::F32)?;
             let batch_loss = loss::cross_entropy(&logits, &labels)?;
             let batch_loss_value = batch_loss.to_scalar::<f32>()?;
@@ -298,20 +322,8 @@ fn main() -> Result<()> {
                 "non-finite training loss in epoch {epoch}"
             );
             optimizer.backward_step(&batch_loss)?;
-            loss_sum += f64::from(batch_loss_value) * indices.len() as f64;
-            trained += indices.len();
-            let batch = batch_index + 1;
-            if batch == 1 || batch % 10 == 0 || batch == train_batches {
-                info!(
-                    epoch,
-                    batch,
-                    train_batches,
-                    batch_loss = batch_loss_value,
-                    train_loss = loss_sum / trained as f64,
-                    elapsed_secs = epoch_start.elapsed().as_secs_f64(),
-                    "Training progress"
-                );
-            }
+            loss_sum += f64::from(batch_loss_value) * count as f64;
+            trained += count;
         }
 
         info!(
@@ -322,8 +334,18 @@ fn main() -> Result<()> {
         );
         let mut correct = 0;
         let mut evaluated = 0;
-        for indices in test_indices.chunks(args.batch_size).take(batch_limit) {
-            let (images, labels) = test.batch(indices, &device)?;
+        let mut test_loader = test.clone();
+        if args.smoke {
+            test_loader = test_loader.take(args.batch_size);
+        }
+        let mut test_loader = test_loader
+            .batch(args.batch_size, false)
+            .compile()
+            .map_err(|err| anyhow::anyhow!("building Rivet evaluation loader: {err}"))?;
+        for batch in test_loader.iter() {
+            let batch =
+                batch.map_err(|err| anyhow::anyhow!("loading Rivet evaluation batch: {err}"))?;
+            let (images, labels, count) = candle_batch(batch, &device)?;
             let logits = model.forward_t(&images, false)?.to_dtype(DType::F32)?;
             correct += logits
                 .argmax(D::Minus1)?
@@ -331,7 +353,7 @@ fn main() -> Result<()> {
                 .to_dtype(DType::U32)?
                 .sum_all()?
                 .to_scalar::<u32>()? as usize;
-            evaluated += indices.len();
+            evaluated += count;
         }
 
         info!(
