@@ -14,5 +14,10 @@ candle-core = "0.11.1"
 candle-nn = "0.11.1"
 clap = { version = "4", features = ["derive"] }
 rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", features = ["blas", "lance"] }
+tch = { version = "0.26", optional = true }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[[example]]
+name = "cifar10_resnet18_tch"
+required-features = ["tch"]

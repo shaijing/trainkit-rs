@@ -1,7 +1,6 @@
 //! Train a CIFAR-10 ResNet-18 with Candle's SGD optimizer.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -10,11 +9,14 @@ use candle_nn::{
     Conv2d, Conv2dConfig, Func, FuncT, ModuleT, Optimizer, SGD, VarBuilder, VarMap, loss,
 };
 use clap::Parser;
-use rivet_vision::datasets::LanceImageDataset;
 use rivet_vision::pipeline::ImagePipeline;
 use rivet_vision::sample::image::ImageBatch;
-use rivet_vision::source::ImageSource;
 use tracing::info;
+
+#[path = "common/cifar10.rs"]
+mod cifar10;
+
+use cifar10::{cached_data_dir, open_split};
 
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;
@@ -46,42 +48,6 @@ struct Args {
     smoke: bool,
     #[arg(long, default_value_t = 42)]
     shuffle_seed: u64,
-}
-
-fn cached_data_dir() -> Result<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("HOME").context("set HOME or pass --data-dir")?)
-        .join(".cache/rivet/datasets/derived/lance/cifar10");
-    let mut candidates = Vec::new();
-    for entry in root.read_dir().with_context(|| {
-        format!(
-            "reading {}; pass --data-dir to select a CIFAR-10 Lance dataset",
-            root.display()
-        )
-    })? {
-        let path = entry?.path();
-        if path.join("train.lance").is_dir() && path.join("test.lance").is_dir() {
-            candidates.push(path);
-        }
-    }
-    ensure!(
-        candidates.len() == 1,
-        "expected one CIFAR-10 Lance dataset in {}; pass --data-dir",
-        root.display()
-    );
-    Ok(candidates.remove(0))
-}
-
-fn open_split(root: &Path, split: &str) -> Result<ImageSource> {
-    let path = root.join(format!("{split}.lance"));
-    let dataset = LanceImageDataset::open(&path, "image", "label")
-        .map_err(|err| anyhow::anyhow!("opening {}: {err}", path.display()))?;
-    let source = ImageSource::from_encoded(Arc::new(dataset));
-    ensure!(
-        !source.is_empty(),
-        "empty dataset split: {}",
-        path.display()
-    );
-    Ok(source)
 }
 
 fn candle_batch(batch: ImageBatch, device: &Device) -> Result<(Tensor, Tensor, usize)> {
