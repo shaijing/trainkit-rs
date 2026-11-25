@@ -1,0 +1,18 @@
+[package]
+name = "can"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+cudnn = ["cuda", "candle-core/cudnn"]
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+tracing = "0.1"
+tracing-subscriber = "0.3"
