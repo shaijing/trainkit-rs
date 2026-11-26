@@ -74,3 +74,6 @@ docs/_build/
 
 # Agents
 /.agents
+
+# Env
+.env
