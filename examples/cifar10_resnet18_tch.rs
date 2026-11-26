@@ -1,12 +1,12 @@
 //! Train CIFAR-10 ResNet-18 with tch SGD and Rivet Lance data loading.
 
-use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use can::torch::amp::autocast;
 use can::torch::models::resnet::resnet18_c;
+use can::torch::optim::lr_scheduler::{LrScheduler, Schedule};
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
@@ -151,6 +151,13 @@ fn main() -> Result<()> {
     let mut optimizer = nn::Sgd::default().build(&vars, args.lr)?;
 
     let epochs = if args.smoke { 1 } else { args.epochs };
+    let mut scheduler = LrScheduler::new(
+        Schedule::CosineAnnealing {
+            steps: epochs as u64,
+            min_lr: args.min_lr,
+        },
+        [args.lr],
+    )?;
     info!(
         device = ?device,
         bf16 = args.bf16,
@@ -169,10 +176,8 @@ fn main() -> Result<()> {
     let training_start = Instant::now();
     for epoch in 1..=epochs {
         let epoch_start = Instant::now();
-        let progress = (epoch - 1) as f64 / epochs as f64;
-        let cosine_weight = 0.5 * (1.0 + (PI * progress).cos());
-        let learning_rate = args.min_lr + (args.lr - args.min_lr) * cosine_weight;
-        optimizer.set_lr(learning_rate);
+        let learning_rate = scheduler.set_step((epoch - 1) as u64)[0];
+        scheduler.apply(&mut optimizer);
         info!(epoch, epochs, learning_rate, "Starting epoch");
         let mut train_loader = train.clone().epoch((epoch - 1) as u64);
         if args.smoke {
