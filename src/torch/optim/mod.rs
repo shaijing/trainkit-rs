@@ -5,6 +5,8 @@ pub mod muon;
 pub mod sam;
 pub mod sgd;
 
+use std::collections::HashSet;
+
 use anyhow::{Result, bail, ensure};
 use tch::{Device, Tensor, nn};
 
@@ -12,6 +14,11 @@ use tch::{Device, Tensor, nn};
 /// Model weights are checkpointed separately.
 pub trait Optimizer {
     type State;
+    type GroupConfig;
+
+    /// Appends an ordered, nonempty group and returns its zero-based index.
+    /// Supply the full configuration for the new group.
+    fn add_param_group(&mut self, params: Vec<Tensor>, config: Self::GroupConfig) -> Result<usize>;
 
     fn zero_grad(&mut self);
     fn trainable_variables(&self) -> Vec<Tensor>;
@@ -34,6 +41,11 @@ pub trait Optimizer {
 
 impl Optimizer for nn::Optimizer {
     type State = ();
+    type GroupConfig = ();
+
+    fn add_param_group(&mut self, _params: Vec<Tensor>, _config: ()) -> Result<usize> {
+        bail!("tch::nn::Optimizer manages parameters and groups through its VarStore")
+    }
 
     /// The tch setter panics if the group does not exist.
     fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()> {
@@ -103,4 +115,130 @@ fn var_store_groups<C: Copy>(vars: &nn::VarStore, config: C) -> Result<Vec<(Vec<
 
 fn foreach_enabled(setting: Option<bool>, device: Device) -> bool {
     setting.unwrap_or(matches!(device, Device::Cuda(_)))
+}
+
+fn validate_new_params(existing: impl IntoIterator<Item = Tensor>, new: &[Tensor]) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut empty = Vec::new();
+    for param in existing {
+        if param.numel() == 0 {
+            empty.push(param);
+        } else {
+            seen.insert((param.device(), param.data_ptr()));
+        }
+    }
+    for param in new {
+        if param.numel() == 0 {
+            for previous in &empty {
+                ensure!(
+                    !param.f_is_set_to(previous)?,
+                    "duplicate optimizer parameter"
+                );
+            }
+            empty.push(param.shallow_clone());
+        } else {
+            ensure!(
+                seen.insert((param.device(), param.data_ptr())),
+                "duplicate optimizer parameter"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tch::Kind;
+
+    fn weights() -> Result<Tensor> {
+        Ok(Tensor::f_ones([2, 2], (Kind::Float, Device::Cpu))?.set_requires_grad(true))
+    }
+
+    fn append_group<O: Optimizer>(
+        optimizer: &mut O,
+        first: &Tensor,
+        second: &Tensor,
+        config: O::GroupConfig,
+    ) -> Result<()>
+    where
+        O::GroupConfig: Copy,
+    {
+        assert!(
+            optimizer
+                .add_param_group(vec![first.shallow_clone()], config)
+                .is_err()
+        );
+        assert!(
+            optimizer
+                .add_param_group(vec![second.shallow_clone(), second.shallow_clone()], config,)
+                .is_err()
+        );
+        assert_eq!(
+            optimizer.add_param_group(vec![second.shallow_clone()], config)?,
+            1
+        );
+        optimizer.set_lr_group(1, 0.042)?;
+        assert_eq!(optimizer.trainable_variables().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn append_group_keeps_existing_state_and_uses_new_group_config() -> Result<()> {
+        let first = weights()?;
+        let second = weights()?;
+        let config = sgd::SgdConfig {
+            momentum: 0.9,
+            ..Default::default()
+        };
+        let mut sgd = sgd::Sgd::new([first.shallow_clone()], config)?;
+        sgd.backward_step(&first.f_sum(Kind::Float)?)?;
+        let saved = sgd.state_dict()?;
+        append_group(&mut sgd, &first, &second, config)?;
+        let state = sgd.state_dict()?;
+        let previous = saved.groups[0].momentum_buffers[0].as_ref().unwrap();
+        assert!(previous.f_equal(state.groups[0].momentum_buffers[0].as_ref().unwrap())?);
+        assert!(state.groups[1].momentum_buffers[0].is_none());
+        assert_eq!(state.groups[1].config.lr, 0.042);
+
+        let config = adamw::AdamWConfig::default();
+        let mut adamw = adamw::AdamW::new([first.shallow_clone()], config)?;
+        append_group(&mut adamw, &first, &second, config)?;
+        assert_eq!(adamw.state_dict()?.groups[1].config.lr, 0.042);
+        Ok(())
+    }
+
+    #[test]
+    fn sam_delegates_group_addition_and_muon_restores_appended_groups() -> Result<()> {
+        let first = weights()?;
+        let second = weights()?;
+        let config = muon::MuonConfig::default();
+        let mut optimizer = sam::Sam::new(
+            muon::Muon::new([first.shallow_clone()], config)?,
+            sam::SamConfig::default(),
+        )?;
+        append_group(&mut optimizer, &first, &second, config)?;
+        let _ = optimizer.step(|| Ok(second.f_square()?.f_sum(Kind::Float)?))?;
+        let state = optimizer.state_dict()?;
+        assert_eq!(state.base_optimizer.config.lr, config.lr);
+        let group = &state.base_optimizer.additional_groups[0];
+        assert_eq!(group.config.lr, 0.042);
+        assert!(group.momentum_buffers[0].is_some());
+
+        let mut restored = muon::Muon::new([weights()?], config)?;
+        assert!(restored.load_state_dict(&state.base_optimizer).is_err());
+        restored.add_param_group(vec![weights()?], config)?;
+        restored.load_state_dict(&state.base_optimizer)?;
+        let restored = restored.state_dict()?;
+        assert_eq!(restored.additional_groups[0].config.lr, 0.042);
+        let previous = group.momentum_buffers[0].as_ref().unwrap();
+        assert!(
+            previous.f_equal(
+                restored.additional_groups[0].momentum_buffers[0]
+                    .as_ref()
+                    .unwrap()
+            )?
+        );
+        Ok(())
+    }
 }

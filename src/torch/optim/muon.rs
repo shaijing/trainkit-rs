@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad};
 
-use super::Optimizer;
+use super::{Optimizer, validate_new_params};
 
 /// Shape-based scaling for the orthogonal update. Weight decay uses the base LR.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,14 @@ struct Parameter {
 pub struct MuonState {
     pub config: MuonConfig,
     pub momentum_buffers: Vec<Option<Tensor>>,
+    pub additional_groups: Vec<MuonGroupState>,
+}
+
+/// Configuration and momentum for an appended parameter group.
+#[derive(Debug)]
+pub struct MuonGroupState {
+    pub config: MuonConfig,
+    pub momentum_buffers: Vec<Option<Tensor>>,
 }
 
 /// Muon for dense matrix and convolution weights.
@@ -73,13 +81,16 @@ pub struct MuonState {
 /// for orthogonalization. Pass biases and normalization gains to a separate
 /// optimizer. Construct this optimizer after setting the model device and dtype.
 pub struct Muon {
+    groups: Vec<Group>,
+}
+
+struct Group {
     config: MuonConfig,
     params: Vec<Parameter>,
 }
 
-impl Muon {
-    /// Takes the tensor handles of the weights to optimize.
-    pub fn new(params: impl IntoIterator<Item = Tensor>, config: MuonConfig) -> Result<Self> {
+impl Group {
+    fn new(params: impl IntoIterator<Item = Tensor>, config: MuonConfig) -> Result<Self> {
         validate_config(config)?;
 
         let mut selected = Vec::new();
@@ -115,16 +126,23 @@ impl Muon {
             params: selected,
         })
     }
+}
+
+impl Muon {
+    /// Takes the tensor handles of the weights to optimize in group zero.
+    pub fn new(params: impl IntoIterator<Item = Tensor>, config: MuonConfig) -> Result<Self> {
+        Ok(Self {
+            groups: vec![Group::new(params, config)?],
+        })
+    }
 
     pub fn set_lr(&mut self, lr: f64) -> Result<()> {
-        validate_lr(lr)?;
-        self.config.lr = lr;
-        Ok(())
+        self.set_lr_group(0, lr)
     }
 
     /// Zeros existing gradient buffers, using tch's tensor-level semantics.
     pub fn zero_grad(&mut self) {
-        for param in &mut self.params {
+        for param in self.groups.iter_mut().flat_map(|group| &mut group.params) {
             param.tensor.zero_grad();
         }
     }
@@ -138,10 +156,10 @@ impl Muon {
     /// Updates the selected parameters from their accumulated gradients.
     pub fn step(&mut self) -> Result<()> {
         no_grad(|| {
-            let config = self.config;
             let gradients = self
-                .params
+                .groups
                 .iter()
+                .flat_map(|group| &group.params)
                 .map(|param| {
                     let gradient = param.tensor.grad();
                     if !param.tensor.requires_grad() || !gradient.defined() {
@@ -152,7 +170,11 @@ impl Muon {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            for (param, gradient) in self.params.iter_mut().zip(gradients) {
+            let params = self
+                .groups
+                .iter_mut()
+                .flat_map(|group| group.params.iter_mut().map(|param| (param, group.config)));
+            for ((param, config), gradient) in params.zip(gradients) {
                 let Some(gradient) = gradient else {
                     continue;
                 };
@@ -196,10 +218,29 @@ impl Muon {
 
 impl Optimizer for Muon {
     type State = MuonState;
+    type GroupConfig = MuonConfig;
+
+    fn add_param_group(&mut self, params: Vec<Tensor>, config: MuonConfig) -> Result<usize> {
+        let group = Group::new(params, config)?;
+        let tensors: Vec<_> = group
+            .params
+            .iter()
+            .map(|param| param.tensor.shallow_clone())
+            .collect();
+        validate_new_params(self.trainable_variables(), &tensors)?;
+        let index = self.groups.len();
+        self.groups.push(group);
+        Ok(index)
+    }
 
     fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()> {
-        ensure!(group == 0, "Muon only has parameter group 0");
-        self.set_lr(lr)
+        validate_lr(lr)?;
+        let group = self
+            .groups
+            .get_mut(group)
+            .ok_or_else(|| anyhow::anyhow!("unknown Muon parameter group {group}"))?;
+        group.config.lr = lr;
+        Ok(())
     }
 
     fn zero_grad(&mut self) {
@@ -223,12 +264,58 @@ impl Optimizer for Muon {
     }
 
     fn trainable_variables(&self) -> Vec<Tensor> {
-        self.params
+        self.groups
             .iter()
+            .flat_map(|group| &group.params)
             .map(|param| param.tensor.shallow_clone())
             .collect()
     }
+
     fn state_dict(&self) -> Result<Self::State> {
+        let first = self.groups[0].state()?;
+        let additional_groups = self.groups[1..]
+            .iter()
+            .map(Group::state)
+            .collect::<Result<_>>()?;
+        Ok(MuonState {
+            config: first.config,
+            momentum_buffers: first.momentum_buffers,
+            additional_groups,
+        })
+    }
+
+    fn load_state_dict(&mut self, state: &Self::State) -> Result<()> {
+        ensure!(
+            self.groups.len() - 1 == state.additional_groups.len(),
+            "Muon parameter group count mismatch"
+        );
+        let saved_groups = std::iter::once((state.config, &state.momentum_buffers)).chain(
+            state
+                .additional_groups
+                .iter()
+                .map(|group| (group.config, &group.momentum_buffers)),
+        );
+        let restored = self
+            .groups
+            .iter()
+            .zip(saved_groups)
+            .map(|(group, (config, buffers))| {
+                validate_config(config)?;
+                Ok((config, group.restore_buffers(buffers)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (group, (config, buffers)) in self.groups.iter_mut().zip(restored) {
+            group.config = config;
+            for (param, buffer) in group.params.iter_mut().zip(buffers) {
+                param.momentum_buffer = buffer;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Group {
+    fn state(&self) -> Result<MuonGroupState> {
         let momentum_buffers = self
             .params
             .iter()
@@ -240,24 +327,22 @@ impl Optimizer for Muon {
                     .transpose()
             })
             .collect::<std::result::Result<_, _>>()?;
-        Ok(MuonState {
+        Ok(MuonGroupState {
             config: self.config,
             momentum_buffers,
         })
     }
 
-    fn load_state_dict(&mut self, state: &Self::State) -> Result<()> {
-        validate_config(state.config)?;
+    fn restore_buffers(&self, buffers: &[Option<Tensor>]) -> Result<Vec<Option<Tensor>>> {
         ensure!(
-            state.momentum_buffers.len() == self.params.len(),
+            buffers.len() == self.params.len(),
             "Muon parameter count mismatch"
         );
-        let buffers = self
-            .params
+        self.params
             .iter()
-            .zip(&state.momentum_buffers)
+            .zip(buffers)
             .enumerate()
-            .map(|(index, (param, buffer))| -> Result<Option<Tensor>> {
+            .map(|(index, (param, buffer))| {
                 let Some(buffer) = buffer else {
                     return Ok(None);
                 };
@@ -275,12 +360,7 @@ impl Optimizer for Muon {
                         .f_to_device(param.tensor.device())?,
                 ))
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.config = state.config;
-        for (param, buffer) in self.params.iter_mut().zip(buffers) {
-            param.momentum_buffer = buffer;
-        }
-        Ok(())
+            .collect()
     }
 }
 

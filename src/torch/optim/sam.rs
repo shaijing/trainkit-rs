@@ -83,6 +83,11 @@ impl<O: Optimizer> Sam<O> {
 
 impl<O: Optimizer> Optimizer for Sam<O> {
     type State = SamState<O::State>;
+    type GroupConfig = O::GroupConfig;
+
+    fn add_param_group(&mut self, params: Vec<Tensor>, config: Self::GroupConfig) -> Result<usize> {
+        self.base_optimizer.add_param_group(params, config)
+    }
 
     fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()> {
         self.base_optimizer.set_lr_group(group, lr)

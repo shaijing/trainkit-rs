@@ -9,6 +9,7 @@ dependencies = [
     "pytorch-optimizer>=4.1.1",
     "safetensors>=0.8.0",
     "torch==2.13",
+    "transformers>=5.24.1",
 ]
 
 [project.scripts]

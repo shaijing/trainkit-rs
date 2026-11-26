@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
 use super::super::foreach;
-use super::{Optimizer, foreach_enabled, var_store_groups};
+use super::{Optimizer, foreach_enabled, validate_new_params, var_store_groups};
 
 /// Options for one SGD parameter group.
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +253,15 @@ impl Parameter {
 
 impl Optimizer for Sgd {
     type State = SgdState;
+    type GroupConfig = SgdConfig;
+
+    fn add_param_group(&mut self, params: Vec<Tensor>, config: Self::GroupConfig) -> Result<usize> {
+        let mut candidate = Self::new(params, config)?;
+        validate_new_params(self.trainable_variables(), &candidate.trainable_variables())?;
+        let index = self.groups.len();
+        self.groups.append(&mut candidate.groups);
+        Ok(index)
+    }
 
     /// Zeros existing buffers using tch tensor-level semantics.
     fn zero_grad(&mut self) {
