@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
-use super::Optimizer;
+use super::{Optimizer, var_store_groups};
 
 /// Options for one SGD parameter group.
 #[derive(Debug, Clone, Copy)]
@@ -86,26 +86,7 @@ impl Sgd {
     /// Uses the VarStore's group indices and parameter registration order.
     /// Empty intermediate groups preserve their index.
     pub fn build(vars: &nn::VarStore, config: SgdConfig) -> Result<Self> {
-        let mut groups = Vec::new();
-        let vars = vars
-            .variables_
-            .lock()
-            .map_err(|_| anyhow::anyhow!("VarStore lock poisoned"))?;
-        for var in &vars.trainable_variables {
-            if !var.tensor.requires_grad() {
-                continue;
-            }
-            let count = var
-                .group
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("invalid SGD group index"))?;
-            if groups.len() < count {
-                groups.try_reserve(count - groups.len())?;
-                groups.resize_with(count, || (Vec::new(), config));
-            }
-            groups[var.group].0.push(var.tensor.shallow_clone());
-        }
-        Self::with_groups(groups)
+        Self::with_groups(var_store_groups(vars, config)?)
     }
 
     /// Group indices and checkpoint order follow the iterator order.

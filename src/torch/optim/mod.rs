@@ -1,3 +1,5 @@
+pub mod adam;
+pub mod adamw;
 pub mod lr_scheduler;
 pub mod muon;
 pub mod sam;
@@ -74,4 +76,27 @@ impl Optimizer for nn::Optimizer {
     fn load_state_dict(&mut self, _state: &Self::State) -> Result<()> {
         bail!("tch::nn::Optimizer does not support loading optimizer state")
     }
+}
+
+fn var_store_groups<C: Copy>(vars: &nn::VarStore, config: C) -> Result<Vec<(Vec<Tensor>, C)>> {
+    let mut groups = Vec::new();
+    let vars = vars
+        .variables_
+        .lock()
+        .map_err(|_| anyhow::anyhow!("VarStore lock poisoned"))?;
+    for var in &vars.trainable_variables {
+        if !var.tensor.requires_grad() {
+            continue;
+        }
+        let count = var
+            .group
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("invalid optimizer group index"))?;
+        if groups.len() < count {
+            groups.try_reserve(count - groups.len())?;
+            groups.resize_with(count, || (Vec::new(), config));
+        }
+        groups[var.group].0.push(var.tensor.shallow_clone());
+    }
+    Ok(groups)
 }
