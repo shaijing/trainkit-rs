@@ -1,11 +1,11 @@
 //! Adam and AdamW for dense floating-point gradients.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
-use super::{Optimizer, var_store_groups};
+use super::{Optimizer, foreach, var_store_groups};
 
 pub type Adam = AdamOptimizer<false>;
 pub type AdamConfig = AdamOptions<false>;
@@ -24,6 +24,8 @@ pub struct AdamOptions<const DECOUPLED: bool> {
     pub weight_decay: f64,
     pub amsgrad: bool,
     pub maximize: bool,
+    /// `Some(true)` enables foreach, `Some(false)` disables it, and `None` selects it on CUDA.
+    pub foreach: Option<bool>,
 }
 
 impl<const DECOUPLED: bool> Default for AdamOptions<DECOUPLED> {
@@ -35,6 +37,7 @@ impl<const DECOUPLED: bool> Default for AdamOptions<DECOUPLED> {
             weight_decay: if DECOUPLED { 0.01 } else { 0.0 },
             amsgrad: false,
             maximize: false,
+            foreach: None,
         }
     }
 }
@@ -145,6 +148,13 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
         Ok(Self { groups: selected })
     }
 
+    /// Changes the foreach setting for every existing parameter group.
+    pub fn set_foreach(&mut self, enabled: Option<bool>) {
+        for group in &mut self.groups {
+            group.config.foreach = enabled;
+        }
+    }
+
     pub fn backward_step(&mut self, loss: &Tensor) -> Result<()> {
         self.zero_grad();
         loss.f_backward()?;
@@ -171,19 +181,68 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
                     gradients.push(active.then_some(grad));
                 }
             }
-            for ((param, config), gradient) in self
-                .groups
-                .iter_mut()
-                .flat_map(|group| group.params.iter_mut().map(|param| (param, group.config)))
-                .zip(gradients)
-            {
-                if let Some(gradient) = gradient {
-                    param.update(gradient, config)?;
+            let mut gradients = gradients.into_iter();
+            for group in &mut self.groups {
+                let mut batches = HashMap::<_, Vec<_>>::new();
+                for (param, gradient) in group.params.iter_mut().zip(gradients.by_ref()) {
+                    if let Some(gradient) = gradient {
+                        let device = param.tensor.device();
+                        if foreach::enabled(group.config.foreach, device) {
+                            batches
+                                .entry((device, param.tensor.kind()))
+                                .or_default()
+                                .push((param, gradient));
+                        } else {
+                            param.update(gradient, group.config)?;
+                        }
+                    }
+                }
+                for batch in batches.into_values() {
+                    update_foreach(batch, group.config)?;
                 }
             }
             Ok(())
         })
     }
+}
+
+fn update_foreach<const DECOUPLED: bool>(
+    mut batch: Vec<(&mut Parameter, Tensor)>,
+    config: AdamOptions<DECOUPLED>,
+) -> Result<()> {
+    let states = batch
+        .iter()
+        .map(|(param, _)| {
+            if let Some(state) = &param.state {
+                return Ok(AdamParameterState {
+                    step: state.step + 1,
+                    exp_avg: state.exp_avg.shallow_clone(),
+                    exp_avg_sq: state.exp_avg_sq.shallow_clone(),
+                    max_exp_avg_sq: state.max_exp_avg_sq.as_ref().map(Tensor::shallow_clone),
+                });
+            }
+            let zero = || param.tensor.f_zeros_like();
+            Ok(AdamParameterState {
+                step: 1,
+                exp_avg: zero()?,
+                exp_avg_sq: zero()?,
+                max_exp_avg_sq: config.amsgrad.then(zero).transpose()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let items: Vec<_> = batch
+        .iter()
+        .zip(&states)
+        .map(|((param, grad), state)| {
+            foreach::AdamItem::new(&param.tensor, grad, state, state.step)
+        })
+        .collect();
+    // The parameters, gradients, and state tensors remain alive through the call.
+    unsafe { foreach::adam(&items, config)? };
+    for ((param, _), state) in batch.iter_mut().zip(states) {
+        param.state = Some(state);
+    }
+    Ok(())
 }
 
 impl Parameter {
@@ -403,7 +462,11 @@ mod tests {
         Ok(Tensor::f_full([], value, (Kind::Double, Device::Cpu))?.set_requires_grad(true))
     }
 
-    fn check_reference<const DECOUPLED: bool>(expected: [f64; 3], moments: [f64; 3]) -> Result<()> {
+    fn check_reference<const DECOUPLED: bool>(
+        expected: [f64; 3],
+        moments: [f64; 3],
+        foreach: bool,
+    ) -> Result<()> {
         let param = scalar(2.0)?;
         let unused = scalar(3.0)?;
         let mut optimizer = AdamOptimizer::new(
@@ -415,6 +478,7 @@ mod tests {
                 weight_decay: 0.2,
                 amsgrad: true,
                 maximize: true,
+                foreach: Some(foreach),
             },
         )?;
         for (gradient, expected) in [3.0, -0.5].into_iter().zip(expected) {
@@ -428,10 +492,15 @@ mod tests {
             AdamOptions::<DECOUPLED>::default(),
         )?;
         restored.load_state_dict(&optimizer.state_dict()?)?;
+        assert_eq!(
+            restored.state_dict()?.groups[0].config.foreach,
+            Some(foreach)
+        );
+        restored.set_foreach(Some(!foreach));
         let loss = restored.step(Some(&mut || Ok(restored_param.f_mul_scalar(0.25)?)))?;
         assert!(!loss.unwrap().requires_grad());
         optimizer.backward_step(&param.f_mul_scalar(0.25)?)?;
-        assert!(param.f_equal(&restored_param)?);
+        assert!((param.f_double_value(&[])? - restored_param.f_double_value(&[])?).abs() < 1e-12);
         assert!((restored_param.f_double_value(&[])? - expected[2]).abs() < 1e-12);
 
         let state = restored.state_dict()?;
@@ -453,22 +522,83 @@ mod tests {
 
     #[test]
     fn adam_matches_pytorch_and_resumes() -> Result<()> {
-        check_reference::<false>(
-            [2.099616858237548, 2.112443752110323, 2.1130268790327027],
-            [
-                -0.008774781877090326,
-                1.1167366565749142,
-                1.6900000000000002,
-            ],
-        )
+        for foreach in [false, true] {
+            check_reference::<false>(
+                [2.099616858237548, 2.112443752110323, 2.1130268790327027],
+                [
+                    -0.008774781877090326,
+                    1.1167366565749142,
+                    1.6900000000000002,
+                ],
+                foreach,
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
     fn adamw_matches_pytorch_and_resumes() -> Result<()> {
         assert_eq!(AdamWConfig::default().weight_decay, 0.01);
-        check_reference::<true>(
-            [2.0596677740863787, 2.0477425948680557, 2.0284023311918338],
-            [-0.375, 1.328125, 2.25],
-        )
+        for foreach in [false, true] {
+            check_reference::<true>(
+                [2.0596677740863787, 2.0477425948680557, 2.0284023311918338],
+                [-0.375, 1.328125, 2.25],
+                foreach,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn foreach_adam_uses_each_parameters_step_for_bias_correction() -> Result<()> {
+        check_foreach_batch(Device::Cpu)?;
+        if tch::Cuda::is_available() {
+            check_foreach_batch(Device::Cuda(0))?;
+        }
+        Ok(())
+    }
+
+    fn check_foreach_batch(device: Device) -> Result<()> {
+        let scalar = |value: f64| -> Result<Tensor> {
+            Ok(Tensor::f_full([], value, (Kind::Double, device))?.set_requires_grad(true))
+        };
+        let first = scalar(2.0)?;
+        let second = scalar(3.0)?;
+        let config = AdamConfig {
+            foreach: (device == Device::Cpu).then_some(true),
+            ..Default::default()
+        };
+        let mut optimizer = Adam::new([first.shallow_clone(), second.shallow_clone()], config)?;
+        optimizer.backward_step(&first.f_mul_scalar(3.0)?)?;
+
+        let first_reference = scalar(first.f_double_value(&[])?)?;
+        let second_reference = scalar(3.0)?;
+        let mut reference = Adam::new(
+            [
+                first_reference.shallow_clone(),
+                second_reference.shallow_clone(),
+            ],
+            config,
+        )?;
+        reference.load_state_dict(&optimizer.state_dict()?)?;
+        reference.set_foreach(Some(false));
+        for (optimizer, first, second) in [
+            (&mut optimizer, &first, &second),
+            (&mut reference, &first_reference, &second_reference),
+        ] {
+            optimizer.backward_step(
+                &first
+                    .f_mul_scalar(-0.5)?
+                    .f_add(&second.f_mul_scalar(2.0)?)?,
+            )?;
+        }
+        let state = optimizer.state_dict()?;
+        assert_eq!(state.groups[0].params[0].as_ref().unwrap().step, 2);
+        assert_eq!(state.groups[0].params[1].as_ref().unwrap().step, 1);
+        assert!((first.f_double_value(&[])? - first_reference.f_double_value(&[])?).abs() < 1e-12);
+        assert!(
+            (second.f_double_value(&[])? - second_reference.f_double_value(&[])?).abs() < 1e-12
+        );
+        Ok(())
     }
 }

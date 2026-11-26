@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
-use super::{Optimizer, var_store_groups};
+use super::{Optimizer, foreach, var_store_groups};
 
 /// Options for one SGD parameter group.
 #[derive(Debug, Clone, Copy)]
@@ -14,6 +14,8 @@ pub struct SgdConfig {
     pub weight_decay: f64,
     pub nesterov: bool,
     pub maximize: bool,
+    /// `Some(true)` enables foreach, `Some(false)` disables it, and `None` selects it on CUDA.
+    pub foreach: Option<bool>,
 }
 
 impl Default for SgdConfig {
@@ -25,6 +27,7 @@ impl Default for SgdConfig {
             weight_decay: 0.0,
             nesterov: false,
             maximize: false,
+            foreach: None,
         }
     }
 }
@@ -123,6 +126,13 @@ impl Sgd {
         Ok(Self { groups: selected })
     }
 
+    /// Changes the foreach setting for every existing parameter group.
+    pub fn set_foreach(&mut self, enabled: Option<bool>) {
+        for group in &mut self.groups {
+            group.config.foreach = enabled;
+        }
+    }
+
     pub fn backward_step(&mut self, loss: &Tensor) -> Result<()> {
         self.zero_grad();
         loss.f_backward()?;
@@ -139,16 +149,57 @@ impl Sgd {
                 );
             }
             for group in &mut self.groups {
+                let mut batches = HashMap::<_, Vec<_>>::new();
                 for param in &mut group.params {
                     let grad = param.tensor.grad();
                     if param.tensor.requires_grad() && grad.defined() {
-                        param.update(grad, group.config)?;
+                        let device = param.tensor.device();
+                        if foreach::enabled(group.config.foreach, device) {
+                            batches
+                                .entry((device, param.tensor.kind()))
+                                .or_default()
+                                .push((param, grad));
+                        } else {
+                            param.update(grad, group.config)?;
+                        }
                     }
+                }
+                for batch in batches.into_values() {
+                    update_foreach(batch, group.config)?;
                 }
             }
             Ok(())
         })
     }
+}
+
+fn update_foreach(mut batch: Vec<(&mut Parameter, Tensor)>, config: SgdConfig) -> Result<()> {
+    let mut buffers = if config.momentum == 0.0 {
+        Vec::new()
+    } else {
+        batch
+            .iter()
+            .map(|(param, _)| {
+                param
+                    .momentum_buffer
+                    .as_ref()
+                    .map_or_else(Tensor::new, Tensor::shallow_clone)
+            })
+            .collect()
+    };
+    let items: Vec<_> = batch
+        .iter()
+        .enumerate()
+        .map(|(index, (param, grad))| {
+            foreach::SgdItem::new(&param.tensor, grad, buffers.get_mut(index))
+        })
+        .collect();
+    // The parameters, gradients, and buffer handles remain alive through the call.
+    unsafe { foreach::sgd(&items, config)? };
+    for ((param, _), buffer) in batch.iter_mut().zip(buffers) {
+        param.momentum_buffer = Some(buffer);
+    }
+    Ok(())
 }
 
 impl Parameter {
@@ -344,6 +395,35 @@ mod tests {
         assert!((param.f_double_value(&[])? - 2.3).abs() < 1e-12);
         assert_eq!(unused.f_double_value(&[])?, 4.0);
         assert!(optimizer.state_dict()?.groups[0].momentum_buffers[0].is_none());
+        Ok(())
+    }
+    #[test]
+    fn foreach_sgd_batches_existing_and_first_momentum_updates() -> Result<()> {
+        check_foreach_batch(Device::Cpu)?;
+        if tch::Cuda::is_available() {
+            check_foreach_batch(Device::Cuda(0))?;
+        }
+        Ok(())
+    }
+
+    fn check_foreach_batch(device: Device) -> Result<()> {
+        let scalar = |value: f64| -> Result<Tensor> {
+            Ok(Tensor::f_full([], value, (Kind::Double, device))?.set_requires_grad(true))
+        };
+        let first = scalar(2.0)?;
+        let second = scalar(3.0)?;
+        let config = SgdConfig {
+            lr: 0.1,
+            momentum: 0.5,
+            dampening: 0.25,
+            foreach: (device == Device::Cpu).then_some(true),
+            ..Default::default()
+        };
+        let mut optimizer = Sgd::new([first.shallow_clone(), second.shallow_clone()], config)?;
+        optimizer.backward_step(&first.f_mul_scalar(3.0)?)?;
+        optimizer.backward_step(&first.f_mul_scalar(3.0)?.f_add(&second.f_mul_scalar(4.0)?)?)?;
+        assert!((first.f_double_value(&[])? - 1.325).abs() < 1e-12);
+        assert!((second.f_double_value(&[])? - 2.6).abs() < 1e-12);
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 pub mod adam;
 pub mod adamw;
+mod foreach;
 pub mod lr_scheduler;
 pub mod muon;
 pub mod sam;
