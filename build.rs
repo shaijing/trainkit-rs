@@ -1,6 +1,9 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    let foreach_api = "src/torch/foreach/bridge.cpp";
+    println!("cargo:rerun-if-changed={foreach_api}");
+    println!("cargo:rerun-if-changed=src/torch/foreach/error.h");
     let autocast_source = "src/torch/amp/autocast.cpp";
     let foreach_source = "src/torch/optim/foreach.cpp";
     println!("cargo:rerun-if-changed={foreach_source}");
@@ -14,5 +17,6 @@ fn main() {
         .flag(include)
         .file(autocast_source)
         .file(foreach_source)
+        .file(foreach_api)
         .compile("can_autocast");
 }
