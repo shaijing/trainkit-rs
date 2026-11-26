@@ -1,6 +1,7 @@
 pub mod lr_scheduler;
 pub mod muon;
 pub mod sam;
+pub mod sgd;
 
 use anyhow::{Result, bail, ensure};
 use tch::{Tensor, nn};
