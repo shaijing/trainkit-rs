@@ -1,3 +1,4 @@
+#[link(name = "can_autocast", kind = "static")]
 unsafe extern "C" {
     fn can_cuda_bf16_autocast_enter(previous_dtype: &mut i32) -> bool;
     fn can_cuda_bf16_autocast_exit(previous_dtype: i32, previously_enabled: bool);
