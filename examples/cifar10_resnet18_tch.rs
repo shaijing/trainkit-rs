@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use can::autocast;
+use can::models::resnet::resnet18;
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
@@ -73,99 +74,6 @@ fn tch_batch(batch: ImageBatch, device: Device) -> Result<(Tensor, Tensor, usize
     Ok((images, labels, count))
 }
 
-fn basic_block(path: nn::Path<'_>, input: i64, output: i64, stride: i64) -> nn::FuncT<'static> {
-    let conv1 = nn::conv2d(
-        &path / "conv1",
-        input,
-        output,
-        3,
-        nn::ConvConfig {
-            stride,
-            padding: 1,
-            bias: false,
-            ..Default::default()
-        },
-    );
-    let bn1 = nn::batch_norm2d(&path / "bn1", output, Default::default());
-    let conv2 = nn::conv2d(
-        &path / "conv2",
-        output,
-        output,
-        3,
-        nn::ConvConfig {
-            padding: 1,
-            bias: false,
-            ..Default::default()
-        },
-    );
-    let bn2 = nn::batch_norm2d(&path / "bn2", output, Default::default());
-    let projection = (stride != 1 || input != output).then(|| {
-        nn::seq_t()
-            .add(nn::conv2d(
-                &path / "downsample" / "0",
-                input,
-                output,
-                1,
-                nn::ConvConfig {
-                    stride,
-                    bias: false,
-                    ..Default::default()
-                },
-            ))
-            .add(nn::batch_norm2d(
-                &path / "downsample" / "1",
-                output,
-                Default::default(),
-            ))
-    });
-
-    nn::func_t(move |xs, train| {
-        let residual = match &projection {
-            Some(projection) => xs.apply_t(projection, train),
-            None => xs.shallow_clone(),
-        };
-        let ys = xs
-            .apply(&conv1)
-            .apply_t(&bn1, train)
-            .relu()
-            .apply(&conv2)
-            .apply_t(&bn2, train);
-        (ys + residual).relu()
-    })
-}
-
-fn resnet18(path: &nn::Path<'_>) -> nn::SequentialT {
-    // Keep the CIFAR-10 resolution in the stem by omitting max pooling.
-    let mut model = nn::seq_t()
-        .add(nn::conv2d(
-            path / "conv1",
-            CHANNELS as i64,
-            64,
-            3,
-            nn::ConvConfig {
-                padding: 1,
-                bias: false,
-                ..Default::default()
-            },
-        ))
-        .add(nn::batch_norm2d(path / "bn1", 64, Default::default()))
-        .add_fn(Tensor::relu);
-
-    let mut input = 64;
-    for (stage, output) in [64, 128, 256, 512].into_iter().enumerate() {
-        let layer = path / format!("layer{}", stage + 1);
-        let stride = if stage == 0 { 1 } else { 2 };
-        model = model
-            .add(basic_block(&layer / "0", input, output, stride))
-            .add(basic_block(&layer / "1", output, output, 1));
-        input = output;
-    }
-
-    model
-        .add_fn(|xs| xs.adaptive_avg_pool2d([1, 1]).flat_view())
-        .add(nn::linear(path / "fc", input, CLASSES, Default::default()))
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
@@ -230,7 +138,7 @@ fn main() -> Result<()> {
 
     tch::manual_seed(args.shuffle_seed as i64);
     let vars = nn::VarStore::new(device);
-    let model = resnet18(&vars.root());
+    let model = resnet18(&vars.root(), CHANNELS as i64, CLASSES);
     let mut optimizer = nn::Sgd::default().build(&vars, args.lr)?;
 
     let epochs = if args.smoke { 1 } else { args.epochs };
