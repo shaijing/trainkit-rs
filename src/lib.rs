@@ -1,4 +1,5 @@
-pub mod autocast;
 pub mod kernels;
-pub mod models;
-pub mod optim;
+pub mod torch;
+
+pub use torch::amp::autocast;
+pub use torch::{models, optim};

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use can::autocast;
-use can::models::resnet::resnet18_c;
+use can::torch::amp::autocast;
+use can::torch::models::resnet::resnet18_c;
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
