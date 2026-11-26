@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
-use super::{Optimizer, foreach, var_store_groups};
+use super::super::foreach;
+use super::{Optimizer, foreach_enabled, var_store_groups};
 
 pub type Adam = AdamOptimizer<false>;
 pub type AdamConfig = AdamOptions<false>;
@@ -187,7 +188,7 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
                 for (param, gradient) in group.params.iter_mut().zip(gradients.by_ref()) {
                     if let Some(gradient) = gradient {
                         let device = param.tensor.device();
-                        if foreach::enabled(group.config.foreach, device) {
+                        if foreach_enabled(group.config.foreach, device) {
                             batches
                                 .entry((device, param.tensor.kind()))
                                 .or_default()
@@ -207,40 +208,75 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
 }
 
 fn update_foreach<const DECOUPLED: bool>(
-    mut batch: Vec<(&mut Parameter, Tensor)>,
+    batch: Vec<(&mut Parameter, Tensor)>,
     config: AdamOptions<DECOUPLED>,
 ) -> Result<()> {
-    let states = batch
-        .iter()
-        .map(|(param, _)| {
-            if let Some(state) = &param.state {
-                return Ok(AdamParameterState {
-                    step: state.step + 1,
-                    exp_avg: state.exp_avg.shallow_clone(),
-                    exp_avg_sq: state.exp_avg_sq.shallow_clone(),
-                    max_exp_avg_sq: state.max_exp_avg_sq.as_ref().map(Tensor::shallow_clone),
-                });
+    let (parameters, mut grads): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+    let count = parameters.len();
+    let mut tensors = Vec::with_capacity(count);
+    let mut means = Vec::with_capacity(count);
+    let mut variances = Vec::with_capacity(count);
+    let mut maxima = Vec::new();
+    let mut steps = Vec::with_capacity(count);
+    let mut step_sizes = Vec::with_capacity(count);
+    let mut corrections = Vec::with_capacity(count);
+    let (beta1, beta2) = config.betas;
+
+    for param in &parameters {
+        tensors.push(param.tensor.shallow_clone());
+        let step = if let Some(state) = &param.state {
+            means.push(state.exp_avg.shallow_clone());
+            variances.push(state.exp_avg_sq.shallow_clone());
+            if let Some(maximum) = &state.max_exp_avg_sq {
+                maxima.push(maximum.shallow_clone());
             }
-            let zero = || param.tensor.f_zeros_like();
-            Ok(AdamParameterState {
-                step: 1,
-                exp_avg: zero()?,
-                exp_avg_sq: zero()?,
-                max_exp_avg_sq: config.amsgrad.then(zero).transpose()?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let items: Vec<_> = batch
-        .iter()
-        .zip(&states)
-        .map(|((param, grad), state)| {
-            foreach::AdamItem::new(&param.tensor, grad, state, state.step)
-        })
-        .collect();
-    // The parameters, gradients, and state tensors remain alive through the call.
-    unsafe { foreach::adam(&items, config)? };
-    for ((param, _), state) in batch.iter_mut().zip(states) {
-        param.state = Some(state);
+            state.step + 1
+        } else {
+            means.push(param.tensor.f_zeros_like()?);
+            variances.push(param.tensor.f_zeros_like()?);
+            if config.amsgrad {
+                maxima.push(param.tensor.f_zeros_like()?);
+            }
+            1
+        };
+        steps.push(step);
+        step_sizes.push(-config.lr / (1.0 - beta1.powf(step as f64)));
+        corrections.push((1.0 - beta2.powf(step as f64)).sqrt());
+    }
+
+    if config.maximize {
+        grads = foreach::neg(&grads)?;
+    }
+    if config.weight_decay != 0.0 {
+        if DECOUPLED {
+            foreach::mul_scalar_(&mut tensors, 1.0 - config.lr * config.weight_decay)?;
+        } else {
+            grads = foreach::add(&grads, &tensors, config.weight_decay)?;
+        }
+    }
+    foreach::lerp_scalar_(&mut means, &grads, 1.0 - beta1)?;
+    foreach::mul_scalar_(&mut variances, beta2)?;
+    foreach::addcmul_(&mut variances, &grads, &grads, 1.0 - beta2)?;
+    let mut denom = if config.amsgrad {
+        foreach::maximum_(&mut maxima, &variances)?;
+        foreach::sqrt(&maxima)?
+    } else {
+        foreach::sqrt(&variances)?
+    };
+    foreach::div_scalars_(&mut denom, &corrections)?;
+    foreach::add_scalar_(&mut denom, config.eps)?;
+    foreach::addcdiv_scalars_(&mut tensors, &means, &denom, &step_sizes)?;
+
+    let mut maxima = maxima.into_iter();
+    for (((param, step), exp_avg), exp_avg_sq) in
+        parameters.into_iter().zip(steps).zip(means).zip(variances)
+    {
+        param.state = Some(AdamParameterState {
+            step,
+            exp_avg,
+            exp_avg_sq,
+            max_exp_avg_sq: maxima.next(),
+        });
     }
     Ok(())
 }

@@ -1,13 +1,12 @@
 pub mod adam;
 pub mod adamw;
-mod foreach;
 pub mod lr_scheduler;
 pub mod muon;
 pub mod sam;
 pub mod sgd;
 
 use anyhow::{Result, bail, ensure};
-use tch::{Tensor, nn};
+use tch::{Device, Tensor, nn};
 
 /// Updates model parameters and exports or restores optimizer state between steps.
 /// Model weights are checkpointed separately.
@@ -100,4 +99,8 @@ fn var_store_groups<C: Copy>(vars: &nn::VarStore, config: C) -> Result<Vec<(Vec<
         groups[var.group].0.push(var.tensor.shallow_clone());
     }
     Ok(groups)
+}
+
+fn foreach_enabled(setting: Option<bool>, device: Device) -> bool {
+    setting.unwrap_or(matches!(device, Device::Cuda(_)))
 }

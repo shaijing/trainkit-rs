@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
-use super::{Optimizer, foreach, var_store_groups};
+use super::super::foreach;
+use super::{Optimizer, foreach_enabled, var_store_groups};
 
 /// Options for one SGD parameter group.
 #[derive(Debug, Clone, Copy)]
@@ -154,7 +155,7 @@ impl Sgd {
                     let grad = param.tensor.grad();
                     if param.tensor.requires_grad() && grad.defined() {
                         let device = param.tensor.device();
-                        if foreach::enabled(group.config.foreach, device) {
+                        if foreach_enabled(group.config.foreach, device) {
                             batches
                                 .entry((device, param.tensor.kind()))
                                 .or_default()
@@ -173,30 +174,44 @@ impl Sgd {
     }
 }
 
-fn update_foreach(mut batch: Vec<(&mut Parameter, Tensor)>, config: SgdConfig) -> Result<()> {
-    let mut buffers = if config.momentum == 0.0 {
-        Vec::new()
-    } else {
-        batch
-            .iter()
-            .map(|(param, _)| {
-                param
-                    .momentum_buffer
-                    .as_ref()
-                    .map_or_else(Tensor::new, Tensor::shallow_clone)
-            })
-            .collect()
-    };
-    let items: Vec<_> = batch
+fn update_foreach(batch: Vec<(&mut Parameter, Tensor)>, config: SgdConfig) -> Result<()> {
+    let (parameters, mut grads): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+    let mut tensors: Vec<_> = parameters
         .iter()
-        .enumerate()
-        .map(|(index, (param, grad))| {
-            foreach::SgdItem::new(&param.tensor, grad, buffers.get_mut(index))
-        })
+        .map(|param| param.tensor.shallow_clone())
         .collect();
-    // The parameters, gradients, and buffer handles remain alive through the call.
-    unsafe { foreach::sgd(&items, config)? };
-    for ((param, _), buffer) in batch.iter_mut().zip(buffers) {
+    if config.maximize {
+        grads = foreach::neg(&grads)?;
+    }
+    if config.weight_decay != 0.0 {
+        grads = foreach::add(&grads, &tensors, config.weight_decay)?;
+    }
+    if config.momentum == 0.0 {
+        return foreach::add_(&mut tensors, &grads, -config.lr);
+    }
+
+    let mut existing = Vec::new();
+    let mut existing_grads = Vec::new();
+    let mut buffers = Vec::with_capacity(parameters.len());
+    for (param, grad) in parameters.iter().zip(&grads) {
+        let buffer = if let Some(buffer) = &param.momentum_buffer {
+            existing.push(buffer.shallow_clone());
+            existing_grads.push(grad.shallow_clone());
+            buffer.shallow_clone()
+        } else {
+            grad.f_detach_copy()?
+        };
+        buffers.push(buffer);
+    }
+    foreach::mul_scalar_(&mut existing, config.momentum)?;
+    foreach::add_(&mut existing, &existing_grads, 1.0 - config.dampening)?;
+    if config.nesterov {
+        let direction = foreach::add(&grads, &buffers, config.momentum)?;
+        foreach::add_(&mut tensors, &direction, -config.lr)?;
+    } else {
+        foreach::add_(&mut tensors, &buffers, -config.lr)?;
+    }
+    for (param, buffer) in parameters.into_iter().zip(buffers) {
         param.momentum_buffer = Some(buffer);
     }
     Ok(())

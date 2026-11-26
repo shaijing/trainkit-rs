@@ -87,7 +87,7 @@ unsafe extern "C" {
 }
 
 /// A non-null pointer must be the current error from a foreach bridge.
-pub(crate) unsafe fn check_error(error: *const c_char) -> Result<()> {
+unsafe fn check_error(error: *const c_char) -> Result<()> {
     if !error.is_null() {
         let message = unsafe { CStr::from_ptr(error) }.to_string_lossy();
         bail!("ATen foreach: {message}");

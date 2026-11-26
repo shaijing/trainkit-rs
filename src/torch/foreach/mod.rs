@@ -7,7 +7,6 @@ use anyhow::Result;
 use tch::Tensor;
 
 mod bridge;
-pub(crate) use bridge::check_error;
 
 macro_rules! variants {
     ($name:ident, $inplace:ident, $op:ident, $( $arg:ident : $ty:ty ),*; $args:expr) => {
