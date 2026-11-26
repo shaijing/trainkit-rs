@@ -3,21 +3,35 @@
 
 namespace amp = at::autocast;
 
-extern "C" bool can_cuda_bf16_autocast_enter(std::int32_t* previous_dtype) {
-    *previous_dtype = static_cast<std::int32_t>(amp::get_autocast_dtype(at::kCUDA));
-    const bool previously_enabled = amp::is_autocast_enabled(at::kCUDA);
-    amp::set_autocast_dtype(at::kCUDA, at::kBFloat16);
-    amp::set_autocast_enabled(at::kCUDA, true);
-    amp::increment_nesting();
-    return previously_enabled;
+namespace {
+constexpr at::DeviceType devices[] = {at::kCPU, at::kCUDA, at::kMPS};
+constexpr at::ScalarType dtypes[] = {at::kHalf, at::kBFloat16};
 }
 
-extern "C" void can_cuda_bf16_autocast_exit(
-    std::int32_t previous_dtype, bool previously_enabled
+extern "C" bool can_autocast_enter(
+    std::uint8_t device, std::uint8_t dtype, bool enabled,
+    std::int32_t* previous_dtype, bool* previously_enabled
+) {
+    const auto device_type = devices[device];
+    if (!amp::is_autocast_available(device_type)) {
+        return false;
+    }
+
+    *previous_dtype = static_cast<std::int32_t>(amp::get_autocast_dtype(device_type));
+    *previously_enabled = amp::is_autocast_enabled(device_type);
+    amp::set_autocast_dtype(device_type, dtypes[dtype]);
+    amp::set_autocast_enabled(device_type, enabled);
+    amp::increment_nesting();
+    return true;
+}
+
+extern "C" void can_autocast_exit(
+    std::uint8_t device, std::int32_t previous_dtype, bool previously_enabled
 ) {
     if (amp::decrement_nesting() == 0) {
         amp::clear_cache();
     }
-    amp::set_autocast_enabled(at::kCUDA, previously_enabled);
-    amp::set_autocast_dtype(at::kCUDA, static_cast<at::ScalarType>(previous_dtype));
+    const auto device_type = devices[device];
+    amp::set_autocast_enabled(device_type, previously_enabled);
+    amp::set_autocast_dtype(device_type, static_cast<at::ScalarType>(previous_dtype));
 }

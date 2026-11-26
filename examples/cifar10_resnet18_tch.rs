@@ -188,7 +188,9 @@ fn main() -> Result<()> {
             let batch =
                 batch.map_err(|err| anyhow::anyhow!("loading Rivet training batch: {err}"))?;
             let (images, labels, count) = tch_batch(batch, device)?;
-            let logits = autocast::cuda_bf16(args.bf16, || model.forward_t(&images, true));
+            let logits = autocast::autocast(device, Kind::BFloat16, args.bf16, || {
+                model.forward_t(&images, true)
+            })?;
             let batch_loss = logits
                 .to_kind(Kind::Float)
                 .cross_entropy_for_logits(&labels);
@@ -227,7 +229,9 @@ fn main() -> Result<()> {
             let batch =
                 batch.map_err(|err| anyhow::anyhow!("loading Rivet evaluation batch: {err}"))?;
             let (images, labels, count) = tch_batch(batch, device)?;
-            let logits = autocast::cuda_bf16(args.bf16, || model.forward_t(&images, false));
+            let logits = autocast::autocast(device, Kind::BFloat16, args.bf16, || {
+                model.forward_t(&images, false)
+            })?;
             correct += logits
                 .argmax(-1, false)
                 .eq_tensor(&labels)
