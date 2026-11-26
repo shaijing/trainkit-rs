@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
+use can::autocast;
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
@@ -12,9 +13,6 @@ use rivet_vision::sample::image::ImageBatch;
 use tch::nn::{self, ModuleT, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
 use tracing::info;
-
-#[path = "common/autocast.rs"]
-mod autocast;
 
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;

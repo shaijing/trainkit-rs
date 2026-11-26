@@ -1,10 +1,6 @@
 use anyhow::{Result, ensure};
+use can::tensor_add_kernel::kernels;
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
-
-#[path = "common/tensor_add_kernel.rs"]
-mod tensor_add_kernel;
-
-use tensor_add_kernel::kernels;
 
 fn main() -> Result<()> {
     const SHAPE: [usize; 3] = [3, 5, 33];

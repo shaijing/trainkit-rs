@@ -1,13 +1,9 @@
 use std::{ffi::c_void, ptr};
 
 use anyhow::{Result, ensure};
+use can::tensor_add_kernel::kernels;
 use cuda_core::{CudaContext, CudaStream, launch_kernel_on_stream, module::Function};
 use tch::{Cuda, Device, Kind, Tensor};
-
-#[path = "common/tensor_add_kernel.rs"]
-mod tensor_add_kernel;
-
-use tensor_add_kernel::kernels;
 
 fn main() -> Result<()> {
     const BLOCK_SIZE: u32 = 256;
@@ -17,7 +13,7 @@ fn main() -> Result<()> {
     // This example and LibTorch both use stream zero on the main thread.
     let ctx = CudaContext::new(DEVICE)?;
     let stream = ctx.default_stream();
-    // SAFETY: cargo oxide embeds this example's own device module.
+    // SAFETY: cargo oxide embeds the device module from the can library.
     let module = unsafe { kernels::load(&ctx)? };
     let add = module.as_cuda_module().load_function("tensor_add")?;
 
