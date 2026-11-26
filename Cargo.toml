@@ -20,3 +20,7 @@ cc = "1"
 [[example]]
 name = "cifar10_resnet18_tch"
 required-features = ["tch"]
+
+[[example]]
+name = "tensor_add_tch"
+required-features = ["tch"]

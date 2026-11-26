@@ -1,23 +1,10 @@
 use anyhow::{Result, ensure};
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread};
-use cuda_host::cuda_module;
 
-#[cuda_module]
-mod kernels {
-    use super::*;
+#[path = "common/tensor_add_kernel.rs"]
+mod tensor_add_kernel;
 
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn tensor_add(lhs: &[f32], rhs: &[f32], mut output: DisjointSlice<f32>) {
-        let idx = thread::index_1d();
-        let i = idx.get();
-        if let Some(value) = output.get_mut(idx) {
-            *value = lhs[i] + rhs[i];
-        }
-    }
-}
+use tensor_add_kernel::kernels;
 
 fn main() -> Result<()> {
     const SHAPE: [usize; 3] = [3, 5, 33];
