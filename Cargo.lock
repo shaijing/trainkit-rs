@@ -839,7 +839,11 @@ dependencies = [
  "cuda-host",
  "rivet-data",
  "rivet-vision",
+ "safetensors",
+ "serde",
+ "serde_json",
  "tch",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

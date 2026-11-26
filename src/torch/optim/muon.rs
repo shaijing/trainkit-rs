@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad};
 
+use super::checkpoint::{CheckpointState, MomentumMetadata};
 use super::{Optimizer, validate_new_params};
 
 /// Shape-based scaling for the orthogonal update. Weight decay uses the base LR.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MuonLrAdjustment {
     /// Scale by sqrt(max(1, rows / columns)).
     #[default]
@@ -15,7 +16,7 @@ pub enum MuonLrAdjustment {
     MatchRmsAdamW,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MuonConfig {
     pub lr: f64,
     pub weight_decay: f64,
@@ -73,6 +74,46 @@ pub struct MuonState {
 pub struct MuonGroupState {
     pub config: MuonConfig,
     pub momentum_buffers: Vec<Option<Tensor>>,
+}
+
+impl CheckpointState for MuonState {
+    type Metadata = Vec<MomentumMetadata<MuonConfig>>;
+
+    fn kind() -> String {
+        "muon".into()
+    }
+
+    fn into_parts(self, tensors: &mut Vec<Tensor>) -> Self::Metadata {
+        std::iter::once(MuonGroupState {
+            config: self.config,
+            momentum_buffers: self.momentum_buffers,
+        })
+        .chain(self.additional_groups)
+        .map(|group| MomentumMetadata::encode(group.config, group.momentum_buffers, tensors))
+        .collect()
+    }
+
+    fn from_parts(metadata: Self::Metadata, tensors: &mut VecDeque<Tensor>) -> Result<Self> {
+        let mut groups = metadata.into_iter();
+        let first = groups
+            .next()
+            .context("checkpoint has no Muon parameter groups")?;
+        let (config, momentum_buffers) = first.decode(tensors)?;
+        let additional_groups = groups
+            .map(|group| {
+                let (config, momentum_buffers) = group.decode(tensors)?;
+                Ok(MuonGroupState {
+                    config,
+                    momentum_buffers,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            config,
+            momentum_buffers,
+            additional_groups,
+        })
+    }
 }
 
 /// Muon for dense matrix and convolution weights.

@@ -1,5 +1,6 @@
 pub mod adam;
 pub mod adamw;
+pub mod checkpoint;
 pub mod lr_scheduler;
 pub mod muon;
 pub mod sam;

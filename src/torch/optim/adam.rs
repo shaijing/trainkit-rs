@@ -1,11 +1,12 @@
 //! Adam and AdamW for dense floating-point gradients.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
 use super::super::foreach;
+use super::checkpoint::{CheckpointState, next_tensor};
 use super::{Optimizer, foreach_enabled, validate_new_params, var_store_groups};
 
 pub type Adam = AdamOptimizer<false>;
@@ -17,7 +18,7 @@ pub type AdamWConfig = AdamOptions<true>;
 pub type AdamWState = AdamStateDict<true>;
 
 /// Hyperparameters for one group. AdamW defaults to decoupled decay of 0.01.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AdamOptions<const DECOUPLED: bool> {
     pub lr: f64,
     pub betas: (f64, f64),
@@ -83,6 +84,80 @@ pub struct AdamGroupState<const DECOUPLED: bool> {
 #[derive(Debug)]
 pub struct AdamStateDict<const DECOUPLED: bool> {
     pub groups: Vec<AdamGroupState<DECOUPLED>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AdamGroupMetadata<const DECOUPLED: bool> {
+    config: AdamOptions<DECOUPLED>,
+    steps: Vec<Option<u64>>,
+}
+
+impl<const DECOUPLED: bool> CheckpointState for AdamStateDict<DECOUPLED> {
+    type Metadata = Vec<AdamGroupMetadata<DECOUPLED>>;
+
+    fn kind() -> String {
+        if DECOUPLED {
+            "adamw".into()
+        } else {
+            "adam".into()
+        }
+    }
+
+    fn into_parts(self, tensors: &mut Vec<Tensor>) -> Self::Metadata {
+        self.groups
+            .into_iter()
+            .map(|group| {
+                let steps = group
+                    .params
+                    .into_iter()
+                    .map(|param| {
+                        param.map(|param| {
+                            tensors.push(param.exp_avg);
+                            tensors.push(param.exp_avg_sq);
+                            tensors.extend(param.max_exp_avg_sq);
+                            param.step
+                        })
+                    })
+                    .collect();
+                AdamGroupMetadata {
+                    config: group.config,
+                    steps,
+                }
+            })
+            .collect()
+    }
+
+    fn from_parts(metadata: Self::Metadata, tensors: &mut VecDeque<Tensor>) -> Result<Self> {
+        let groups = metadata
+            .into_iter()
+            .map(|group| {
+                let params = group
+                    .steps
+                    .into_iter()
+                    .map(|step| {
+                        step.map(|step| {
+                            Ok(AdamParameterState {
+                                step,
+                                exp_avg: next_tensor(tensors)?,
+                                exp_avg_sq: next_tensor(tensors)?,
+                                max_exp_avg_sq: group
+                                    .config
+                                    .amsgrad
+                                    .then(|| next_tensor(tensors))
+                                    .transpose()?,
+                            })
+                        })
+                        .transpose()
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(AdamGroupState {
+                    config: group.config,
+                    params,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { groups })
+    }
 }
 
 struct Parameter {

@@ -11,7 +11,11 @@ cuda-device = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-
 cuda-host = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-host" }
 rivet-data = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main" }
 rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = ["blas"] }
+safetensors = "0.3.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tch = "0.26"
+tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["chrono"] }
 

@@ -1,10 +1,13 @@
+use std::collections::VecDeque;
+
 use anyhow::{Context, Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad_guard};
 
 use super::Optimizer;
+use super::checkpoint::CheckpointState;
 
 /// Options for sharpness-aware minimization (SAM).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SamConfig {
     pub rho: f64,
     pub adaptive: bool,
@@ -35,6 +38,34 @@ pub struct Sam<O = nn::Optimizer> {
 pub struct SamState<S> {
     pub config: SamConfig,
     pub base_optimizer: S,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SamMetadata<M> {
+    config: SamConfig,
+    base_optimizer: M,
+}
+
+impl<S: CheckpointState> CheckpointState for SamState<S> {
+    type Metadata = SamMetadata<S::Metadata>;
+
+    fn kind() -> String {
+        format!("sam({})", S::kind())
+    }
+
+    fn into_parts(self, tensors: &mut Vec<Tensor>) -> Self::Metadata {
+        SamMetadata {
+            config: self.config,
+            base_optimizer: self.base_optimizer.into_parts(tensors),
+        }
+    }
+
+    fn from_parts(metadata: Self::Metadata, tensors: &mut VecDeque<Tensor>) -> Result<Self> {
+        Ok(Self {
+            config: metadata.config,
+            base_optimizer: S::from_parts(metadata.base_optimizer, tensors)?,
+        })
+    }
 }
 
 impl<O: Optimizer> Sam<O> {

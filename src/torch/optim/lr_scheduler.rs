@@ -19,7 +19,7 @@ pub trait SchedulerState {
 }
 
 /// Closed-form schedules evaluated against each parameter group's base rate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Schedule {
     Step {
         step_size: u64,
@@ -61,7 +61,7 @@ pub enum Schedule {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub enum Cooldown {
     Cosine,
     Linear,
@@ -81,7 +81,7 @@ pub struct LrScheduler {
 }
 
 /// The current rates can be recomputed from this state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LrSchedulerState {
     pub schedule: Schedule,
     pub base_lrs: Vec<f64>,
@@ -310,20 +310,20 @@ fn apply_group_lrs(optimizer: &mut (impl Optimizer + ?Sized), lrs: &[f64]) -> Re
 }
 
 /// Determines whether a smaller or larger metric represents improvement.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub enum PlateauMode {
     #[default]
     Min,
     Max,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum PlateauThreshold {
     Relative(f64),
     Absolute(f64),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct PlateauConfig {
     pub mode: PlateauMode,
     pub factor: f64,
@@ -358,7 +358,7 @@ pub struct ReduceLrOnPlateau {
 }
 
 /// Metric history, rates, and configuration required to resume plateau detection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReduceLrOnPlateauState {
     pub config: PlateauConfig,
     pub last_lrs: Vec<f64>,

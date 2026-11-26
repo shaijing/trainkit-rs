@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, ensure};
 use tch::{Tensor, nn, no_grad};
 
 use super::super::foreach;
+use super::checkpoint::{CheckpointState, MomentumMetadata};
 use super::{Optimizer, foreach_enabled, validate_new_params, var_store_groups};
 
 /// Options for one SGD parameter group.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SgdConfig {
     pub lr: f64,
     pub momentum: f64,
@@ -64,6 +65,35 @@ pub struct SgdGroupState {
 #[derive(Debug)]
 pub struct SgdState {
     pub groups: Vec<SgdGroupState>,
+}
+
+impl CheckpointState for SgdState {
+    type Metadata = Vec<MomentumMetadata<SgdConfig>>;
+
+    fn kind() -> String {
+        "sgd".into()
+    }
+
+    fn into_parts(self, tensors: &mut Vec<Tensor>) -> Self::Metadata {
+        self.groups
+            .into_iter()
+            .map(|group| MomentumMetadata::encode(group.config, group.momentum_buffers, tensors))
+            .collect()
+    }
+
+    fn from_parts(metadata: Self::Metadata, tensors: &mut VecDeque<Tensor>) -> Result<Self> {
+        let groups = metadata
+            .into_iter()
+            .map(|group| {
+                let (config, momentum_buffers) = group.decode(tensors)?;
+                Ok(SgdGroupState {
+                    config,
+                    momentum_buffers,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { groups })
+    }
 }
 
 struct Parameter {
