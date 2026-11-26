@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use can::tensor_add_kernel::kernels;
+use can::kernels::tensor_add;
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 
 fn main() -> Result<()> {
@@ -18,7 +18,7 @@ fn main() -> Result<()> {
     let mut output_dev = DeviceBuffer::<f32>::zeroed(&stream, len)?;
 
     // SAFETY: cargo oxide builds and embeds the device bundle for this module.
-    let module = unsafe { kernels::load(&ctx)? };
+    let module = unsafe { tensor_add::load(&ctx)? };
     let grid_size = u32::try_from(len)?.div_ceil(BLOCK_SIZE);
     let launch = module.prepare_tensor_add(LaunchConfig1D::new(grid_size, BLOCK_SIZE, 0))?;
     module.tensor_add(&stream, &launch, &lhs_dev, &rhs_dev, &mut output_dev)?;
