@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad};
 
-use super::{GradientOptimizer, Optimizer};
+use super::Optimizer;
 
 /// Shape-based scaling for the orthogonal update. Weight decay uses the base LR.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -194,13 +194,27 @@ impl Muon {
     }
 }
 
-impl GradientOptimizer for Muon {
+impl Optimizer for Muon {
+    type State = MuonState;
+
     fn zero_grad(&mut self) {
         Muon::zero_grad(self);
     }
 
-    fn step(&mut self) -> Result<()> {
-        Muon::step(self)
+    fn step(
+        &mut self,
+        loss_fn: Option<&mut dyn FnMut() -> Result<Tensor>>,
+    ) -> Result<Option<Tensor>> {
+        let loss = if let Some(loss_fn) = loss_fn {
+            self.zero_grad();
+            let loss = loss_fn()?;
+            loss.f_backward()?;
+            Some(loss.f_detach()?)
+        } else {
+            None
+        };
+        Muon::step(self)?;
+        Ok(loss)
     }
 
     fn trainable_variables(&self) -> Vec<Tensor> {
@@ -209,11 +223,6 @@ impl GradientOptimizer for Muon {
             .map(|param| param.tensor.shallow_clone())
             .collect()
     }
-}
-
-impl Optimizer for Muon {
-    type State = MuonState;
-
     fn state_dict(&self) -> Result<Self::State> {
         let momentum_buffers = self
             .params

@@ -1,7 +1,7 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad_guard};
 
-use super::{GradientOptimizer, Optimizer};
+use super::Optimizer;
 
 /// Options for sharpness-aware minimization (SAM).
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +37,7 @@ pub struct SamState<S> {
     pub base_optimizer: S,
 }
 
-impl<O: GradientOptimizer> Sam<O> {
+impl<O: Optimizer> Sam<O> {
     pub fn new(base_optimizer: O, config: SamConfig) -> Result<Self> {
         validate_config(config)?;
         Ok(Self {
@@ -76,13 +76,29 @@ impl<O: GradientOptimizer> Sam<O> {
         restore?;
         second_pass?;
 
-        self.base_optimizer.step()?;
+        self.base_optimizer.step(None)?;
         Ok(loss)
     }
 }
 
-impl<O: GradientOptimizer + Optimizer> Optimizer for Sam<O> {
+impl<O: Optimizer> Optimizer for Sam<O> {
     type State = SamState<O::State>;
+
+    fn zero_grad(&mut self) {
+        self.base_optimizer.zero_grad();
+    }
+
+    fn trainable_variables(&self) -> Vec<Tensor> {
+        self.base_optimizer.trainable_variables()
+    }
+
+    fn step(
+        &mut self,
+        loss_fn: Option<&mut dyn FnMut() -> Result<Tensor>>,
+    ) -> Result<Option<Tensor>> {
+        let loss_fn = loss_fn.context("SAM requires a loss closure")?;
+        Sam::step(self, loss_fn).map(Some)
+    }
 
     fn state_dict(&self) -> Result<Self::State> {
         Ok(SamState {
@@ -221,7 +237,10 @@ mod tests {
             },
         )?;
         let loss = |weights: &Tensor| Ok(weights.f_square()?.f_sum(Kind::Float)?);
-        let _ = optimizer.step(|| loss(&weights))?;
+        assert!(Optimizer::step(&mut optimizer, None).is_err());
+        let detached_loss = Optimizer::step(&mut optimizer, Some(&mut || loss(&weights)))?
+            .expect("SAM returns the first loss");
+        assert!(!detached_loss.requires_grad());
 
         let mut state = optimizer.state_dict()?;
         let buffer = state.base_optimizer.momentum_buffers[0].as_ref().unwrap();
@@ -249,6 +268,28 @@ mod tests {
         let _ = optimizer.step(|| loss(&weights))?;
         let _ = restored.step(|| loss(&restored_weights))?;
         assert!(weights.f_equal(&restored_weights)?);
+        Ok(())
+    }
+
+    #[test]
+    fn sam_with_tch_sgd_can_train_but_cannot_checkpoint() -> Result<()> {
+        use tch::nn::OptimizerConfig;
+
+        let vars = nn::VarStore::new(Device::Cpu);
+        let weights = vars.root().ones("weights", &[2, 3]);
+        let mut optimizer = Sam::new(nn::Sgd::default().build(&vars, 0.1)?, SamConfig::default())?;
+        let original = weights.f_detach_copy()?;
+        let _ = optimizer.step(|| Ok(weights.f_square()?.f_sum(Kind::Float)?))?;
+        assert!(!weights.f_equal(&original)?);
+        assert!(optimizer.state_dict().is_err());
+        assert!(
+            optimizer
+                .load_state_dict(&SamState {
+                    config: SamConfig::default(),
+                    base_optimizer: (),
+                })
+                .is_err()
+        );
         Ok(())
     }
 }
