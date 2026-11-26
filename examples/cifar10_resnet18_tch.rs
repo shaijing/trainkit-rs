@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use can::autocast;
-use can::models::resnet::resnet18;
+use can::models::resnet::resnet18_c;
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
@@ -147,7 +147,7 @@ fn main() -> Result<()> {
 
     tch::manual_seed(args.shuffle_seed as i64);
     let vars = nn::VarStore::new(device);
-    let model = resnet18(&vars.root(), CHANNELS as i64, CLASSES);
+    let model = resnet18_c(&vars.root(), CHANNELS as i64, CLASSES);
     let mut optimizer = nn::Sgd::default().build(&vars, args.lr)?;
 
     let epochs = if args.smoke { 1 } else { args.epochs };
