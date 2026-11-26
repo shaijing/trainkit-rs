@@ -21,6 +21,8 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;
 const CLASSES: i64 = 10;
+const MEAN: [f32; CHANNELS] = [0.4914, 0.4822, 0.4465];
+const STD: [f32; CHANNELS] = [0.2470, 0.2435, 0.2616];
 
 #[derive(Parser)]
 #[command(about = "Train a ResNet-18 on a Rivet CIFAR-10 Lance dataset with tch and SGD")]
@@ -35,16 +37,27 @@ struct Args {
     /// Number of Rivet data loading workers.
     #[arg(long, default_value_t = 4)]
     workers: usize,
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 200)]
     epochs: usize,
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, visible_alias = "batch_size", default_value_t = 128)]
     batch_size: usize,
     /// Initial learning rate for cosine annealing.
-    #[arg(long, default_value_t = 0.01)]
+    #[arg(long, default_value_t = 0.1)]
     lr: f64,
+    /// SGD momentum.
+    #[arg(long, default_value_t = 0.9)]
+    momentum: f64,
+    /// SGD weight decay.
+    #[arg(long, visible_alias = "weight_decay", default_value_t = 5e-4)]
+    weight_decay: f64,
     /// Lower bound for the cosine learning rate.
-    #[arg(long, default_value_t = 0.0)]
-    min_lr: f64,
+    #[arg(
+        long,
+        visible_alias = "lr_min",
+        alias = "min-lr",
+        default_value_t = 1e-6
+    )]
+    lr_min: f64,
     /// Use the CUDA device at this index.
     #[arg(long)]
     cuda: Option<usize>,
@@ -71,11 +84,9 @@ fn tch_batch(batch: ImageBatch, device: Device) -> Result<(Tensor, Tensor, usize
         "CIFAR-10 labels must be in 0..{CLASSES}"
     );
 
-    let images = Tensor::f_from_slice(&batch.images.to_vec::<u8>()?)?
+    let images = Tensor::f_from_slice(&batch.images.to_vec::<f32>()?)?
         .view([count as i64, CHANNELS as i64, SIDE as i64, SIDE as i64])
-        .to_device(device)
-        .to_kind(Kind::Float)
-        / 255.;
+        .to_device(device);
     let labels = Tensor::f_from_slice(&labels)?.to_device(device);
     Ok((images, labels, count))
 }
@@ -94,8 +105,8 @@ fn main() -> Result<()> {
         "--lr must be finite and positive"
     );
     ensure!(
-        args.min_lr.is_finite() && (0.0..=args.lr).contains(&args.min_lr),
-        "--min-lr must be finite and between 0 and --lr"
+        args.lr_min.is_finite() && (0.0..=args.lr).contains(&args.lr_min),
+        "--lr-min must be finite and between 0 and --lr"
     );
     let device = match args.cuda {
         Some(index) => {
@@ -139,12 +150,19 @@ fn main() -> Result<()> {
     let pipeline = |source| {
         ImagePipeline::from_source(source)
             .decode_image()
-            .pil_to_tensor()
             .workers(args.workers)
             .prefetch_batches(2)
     };
-    let train = pipeline(train).shuffle(args.shuffle_seed);
-    let test = pipeline(test);
+    let train = pipeline(train)
+        .random_crop(SIDE as u32, SIDE as u32, 4)
+        .random_horizontal_flip(0.5)
+        .to_tensor()
+        .normalize(MEAN.to_vec(), STD.to_vec())
+        .seed(args.shuffle_seed)
+        .shuffle(args.shuffle_seed);
+    let test = pipeline(test)
+        .to_tensor()
+        .normalize(MEAN.to_vec(), STD.to_vec());
 
     tch::manual_seed(args.shuffle_seed as i64);
     let vars = nn::VarStore::new(device);
@@ -153,6 +171,8 @@ fn main() -> Result<()> {
         &vars,
         SgdConfig {
             lr: args.lr,
+            momentum: args.momentum,
+            weight_decay: args.weight_decay,
             ..Default::default()
         },
     )?;
@@ -161,7 +181,7 @@ fn main() -> Result<()> {
     let mut scheduler = LrScheduler::new(
         Schedule::CosineAnnealing {
             steps: epochs as u64,
-            min_lr: args.min_lr,
+            min_lr: args.lr_min,
         },
         [args.lr],
     )?;
@@ -171,7 +191,9 @@ fn main() -> Result<()> {
         epochs,
         batch_size = args.batch_size,
         learning_rate = args.lr,
-        min_lr = args.min_lr,
+        momentum = args.momentum,
+        weight_decay = args.weight_decay,
+        lr_min = args.lr_min,
         shuffle_seed = args.shuffle_seed,
         smoke = args.smoke,
         workers = args.workers,
