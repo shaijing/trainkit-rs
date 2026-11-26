@@ -1,4 +1,4 @@
-//! Train CIFAR-10 ResNet-18 with tch SGD and Rivet Lance data loading.
+//! Train CIFAR-10 ResNet-18 with Rust SGD and Rivet Lance data loading.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -7,12 +7,13 @@ use anyhow::{Context, Result, ensure};
 use can::torch::amp::autocast;
 use can::torch::models::resnet::resnet18_c;
 use can::torch::optim::lr_scheduler::{LrScheduler, Schedule};
+use can::torch::optim::sgd::{Sgd, SgdConfig};
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
 use rivet_vision::pipeline::ImagePipeline;
 use rivet_vision::sample::image::ImageBatch;
-use tch::nn::{self, ModuleT, OptimizerConfig};
+use tch::nn::{self, ModuleT};
 use tch::{Device, Kind, Tensor};
 use tracing::info;
 use tracing_subscriber::fmt::time::ChronoLocal;
@@ -148,7 +149,13 @@ fn main() -> Result<()> {
     tch::manual_seed(args.shuffle_seed as i64);
     let vars = nn::VarStore::new(device);
     let model = resnet18_c(&vars.root(), CHANNELS as i64, CLASSES);
-    let mut optimizer = nn::Sgd::default().build(&vars, args.lr)?;
+    let mut optimizer = Sgd::build(
+        &vars,
+        SgdConfig {
+            lr: args.lr,
+            ..Default::default()
+        },
+    )?;
 
     let epochs = if args.smoke { 1 } else { args.epochs };
     let mut scheduler = LrScheduler::new(
@@ -204,7 +211,7 @@ fn main() -> Result<()> {
                 batch_loss_value.is_finite(),
                 "non-finite training loss in epoch {epoch}"
             );
-            optimizer.backward_step(&batch_loss);
+            optimizer.backward_step(&batch_loss)?;
             loss_sum += batch_loss_value * count as f64;
             trained += count;
         }
