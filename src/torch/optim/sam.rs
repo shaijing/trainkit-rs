@@ -84,6 +84,10 @@ impl<O: Optimizer> Sam<O> {
 impl<O: Optimizer> Optimizer for Sam<O> {
     type State = SamState<O::State>;
 
+    fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()> {
+        self.base_optimizer.set_lr_group(group, lr)
+    }
+
     fn zero_grad(&mut self) {
         self.base_optimizer.zero_grad();
     }

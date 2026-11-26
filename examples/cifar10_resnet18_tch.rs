@@ -177,7 +177,7 @@ fn main() -> Result<()> {
     for epoch in 1..=epochs {
         let epoch_start = Instant::now();
         let learning_rate = scheduler.set_step((epoch - 1) as u64)[0];
-        scheduler.apply(&mut optimizer);
+        scheduler.apply(&mut optimizer)?;
         info!(epoch, epochs, learning_rate, "Starting epoch");
         let mut train_loader = train.clone().epoch((epoch - 1) as u64);
         if args.smoke {

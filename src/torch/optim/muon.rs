@@ -197,6 +197,11 @@ impl Muon {
 impl Optimizer for Muon {
     type State = MuonState;
 
+    fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()> {
+        ensure!(group == 0, "Muon only has parameter group 0");
+        self.set_lr(lr)
+    }
+
     fn zero_grad(&mut self) {
         Muon::zero_grad(self);
     }

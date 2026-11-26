@@ -6,8 +6,8 @@
 
 use std::f64::consts::PI;
 
+use super::Optimizer;
 use anyhow::{Result, ensure};
-use tch::nn;
 
 /// Captures and restores a scheduler's progress between training updates.
 /// Call the scheduler's `apply` method after loading to update the optimizer.
@@ -129,9 +129,8 @@ impl LrScheduler {
     }
 
     /// Writes the current rates to the corresponding existing optimizer groups.
-    /// For SAM, pass its base optimizer.
-    pub fn apply(&self, optimizer: &mut nn::Optimizer) {
-        apply_group_lrs(optimizer, self.last_lrs());
+    pub fn apply(&self, optimizer: &mut (impl Optimizer + ?Sized)) -> Result<()> {
+        apply_group_lrs(optimizer, self.last_lrs())
     }
 }
 
@@ -303,10 +302,11 @@ fn unit_interval(value: f64) -> bool {
     (0.0..=1.0).contains(&value)
 }
 
-fn apply_group_lrs(optimizer: &mut nn::Optimizer, lrs: &[f64]) {
+fn apply_group_lrs(optimizer: &mut (impl Optimizer + ?Sized), lrs: &[f64]) -> Result<()> {
     for (group, &lr) in lrs.iter().enumerate() {
-        optimizer.set_lr_group(group, lr);
+        optimizer.set_lr_group(group, lr)?;
     }
+    Ok(())
 }
 
 /// Determines whether a smaller or larger metric represents improvement.
@@ -439,8 +439,9 @@ impl ReduceLrOnPlateau {
         &self.last_lrs
     }
 
-    pub fn apply(&self, optimizer: &mut nn::Optimizer) {
-        apply_group_lrs(optimizer, self.last_lrs());
+    /// Writes the current rates to the corresponding existing optimizer groups.
+    pub fn apply(&self, optimizer: &mut (impl Optimizer + ?Sized)) -> Result<()> {
+        apply_group_lrs(optimizer, self.last_lrs())
     }
 
     fn is_better(&self, metric: f64, best: f64) -> bool {
@@ -497,6 +498,28 @@ impl SchedulerState for ReduceLrOnPlateau {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::torch::optim::muon::{Muon, MuonConfig};
+    use crate::torch::optim::sam::{Sam, SamConfig};
+    use tch::{Device, Kind, Tensor};
+
+    #[test]
+    fn schedulers_apply_rates_directly_to_sam_with_muon() -> Result<()> {
+        let weights = Tensor::f_ones([2, 3], (Kind::Float, Device::Cpu))?.set_requires_grad(true);
+        let mut optimizer = Sam::new(
+            Muon::new([weights], MuonConfig::default())?,
+            SamConfig::default(),
+        )?;
+        let mut scheduler = LrScheduler::new(Schedule::Exponential { gamma: 0.5 }, [0.02])?;
+        scheduler.step();
+        scheduler.apply(&mut optimizer)?;
+        assert_rates(&[optimizer.state_dict()?.base_optimizer.config.lr], &[0.01]);
+
+        let plateau = ReduceLrOnPlateau::new(PlateauConfig::default(), [0.03], [0.0])?;
+        plateau.apply(&mut optimizer)?;
+        assert!(optimizer.set_lr_group(1, 0.02).is_err());
+        assert_rates(&[optimizer.state_dict()?.base_optimizer.config.lr], &[0.03]);
+        Ok(())
+    }
 
     #[test]
     fn cosine_restores_step_and_recomputes_group_rates() -> Result<()> {

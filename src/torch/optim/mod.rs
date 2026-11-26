@@ -2,7 +2,7 @@ pub mod lr_scheduler;
 pub mod muon;
 pub mod sam;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use tch::{Tensor, nn};
 
 /// Updates model parameters and exports or restores optimizer state between steps.
@@ -12,6 +12,9 @@ pub trait Optimizer {
 
     fn zero_grad(&mut self);
     fn trainable_variables(&self) -> Vec<Tensor>;
+
+    /// Sets the learning rate of an existing, zero-indexed parameter group.
+    fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()>;
 
     /// With a closure, the optimizer clears gradients and runs backward on the
     /// returned loss. The closure only computes the loss and may run more than
@@ -28,6 +31,16 @@ pub trait Optimizer {
 
 impl Optimizer for nn::Optimizer {
     type State = ();
+
+    /// The tch setter panics if the group does not exist.
+    fn set_lr_group(&mut self, group: usize, lr: f64) -> Result<()> {
+        ensure!(
+            lr.is_finite() && lr >= 0.0,
+            "learning rate must be finite and non-negative"
+        );
+        nn::Optimizer::set_lr_group(self, group, lr);
+        Ok(())
+    }
 
     fn zero_grad(&mut self) {
         nn::Optimizer::zero_grad(self);
