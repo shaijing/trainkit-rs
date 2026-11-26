@@ -837,6 +837,7 @@ dependencies = [
  "cuda-core",
  "cuda-device",
  "cuda-host",
+ "rivet-data",
  "rivet-vision",
  "tch",
  "tracing",

@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use rivet_data::dataset::DatasetLoadResult;
+use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
 use rivet_vision::pipeline::ImagePipeline;
 use rivet_vision::sample::image::ImageBatch;
 use tch::nn::{self, ModuleT, OptimizerConfig};
@@ -13,10 +15,6 @@ use tracing::info;
 
 #[path = "common/autocast.rs"]
 mod autocast;
-#[path = "common/cifar10.rs"]
-mod cifar10;
-
-use cifar10::{cached_data_dir, open_split};
 
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;
@@ -25,7 +23,11 @@ const CLASSES: i64 = 10;
 #[derive(Parser)]
 #[command(about = "Train a ResNet-18 on a Rivet CIFAR-10 Lance dataset with tch and SGD")]
 struct Args {
-    /// Directory containing train.lance and test.lance.
+    /// Rivet dataset source or local Lance root (default: torch:CIFAR10).
+    /// For torch: sources, prepare the Lance cache with rivet download <source> --format lance.
+    #[arg(long, conflicts_with = "data_dir")]
+    dataset: Option<String>,
+    /// Local Lance root containing the train and test splits.
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Number of Rivet data loading workers.
@@ -186,13 +188,32 @@ fn main() -> Result<()> {
         None => Device::Cpu,
     };
 
-    let data_dir = match &args.data_dir {
-        Some(path) => path.clone(),
-        None => cached_data_dir()?,
+    let location = match &args.data_dir {
+        Some(path) => DatasetLocation::Local(path),
+        None => DatasetLocation::from(args.dataset.as_deref().unwrap_or("torch:CIFAR10")),
     };
-    info!(data_dir = %data_dir.display(), "Opening Rivet CIFAR-10 Lance dataset");
-    let train = open_split(&data_dir, "train")?;
-    let test = open_split(&data_dir, "test")?;
+    info!(?location, "Opening Rivet CIFAR-10 dataset");
+    let loaded = load_dataset(location, &LoadDatasetOptions::default()).with_context(|| {
+        if let DatasetLocation::Remote(source) = location
+            && source.starts_with("torch:")
+        {
+            return format!(
+                "opening {source}; prepare its Lance cache with rivet download '{source}' --format lance"
+            );
+        }
+        format!("opening {location:?}")
+    })?;
+    let DatasetLoadResult::Bundle(bundle) = loaded else {
+        anyhow::bail!("CIFAR-10 requires a dataset with train and test splits");
+    };
+    let train = bundle
+        .split("train")
+        .context("missing CIFAR-10 train split")?;
+    let test = bundle
+        .split("test")
+        .context("missing CIFAR-10 test split")?;
+    ensure!(!train.is_empty(), "empty CIFAR-10 train split");
+    ensure!(!test.is_empty(), "empty CIFAR-10 test split");
     let train_samples = train.len();
     let test_samples = test.len();
     let pipeline = |source| {

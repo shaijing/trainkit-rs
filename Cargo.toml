@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 cuda-core = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-core" }
 cuda-device = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-device" }
 cuda-host = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-host" }
+rivet-data = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main" }
 rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = ["blas"] }
 tch = { version = "0.26", optional = true }
 tracing = "0.1"
