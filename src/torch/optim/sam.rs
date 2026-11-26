@@ -1,6 +1,8 @@
 use anyhow::{Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad_guard};
 
+use super::{GradientOptimizer, Optimizer};
+
 /// Options for sharpness-aware minimization (SAM).
 #[derive(Debug, Clone, Copy)]
 pub struct SamConfig {
@@ -23,21 +25,21 @@ impl Default for SamConfig {
 
 /// SAM uses two forward/backward passes and delegates the final update to a
 /// tch optimizer such as SGD or AdamW.
-pub struct Sam {
-    base_optimizer: nn::Optimizer,
+pub struct Sam<O = nn::Optimizer> {
+    base_optimizer: O,
     config: SamConfig,
 }
 
-impl Sam {
-    pub fn new(base_optimizer: nn::Optimizer, config: SamConfig) -> Result<Self> {
-        ensure!(
-            config.rho.is_finite() && config.rho >= 0.0,
-            "SAM rho must be finite and non-negative"
-        );
-        ensure!(
-            config.perturb_eps.is_finite() && config.perturb_eps >= 0.0,
-            "SAM perturbation epsilon must be finite and non-negative"
-        );
+/// SAM configuration and the base optimizer's state at a step boundary.
+#[derive(Debug)]
+pub struct SamState<S> {
+    pub config: SamConfig,
+    pub base_optimizer: S,
+}
+
+impl<O: GradientOptimizer> Sam<O> {
+    pub fn new(base_optimizer: O, config: SamConfig) -> Result<Self> {
+        validate_config(config)?;
         Ok(Self {
             base_optimizer,
             config,
@@ -45,7 +47,7 @@ impl Sam {
     }
 
     /// Gives schedulers access to the base optimizer and its parameter groups.
-    pub fn base_optimizer_mut(&mut self) -> &mut nn::Optimizer {
+    pub fn base_optimizer_mut(&mut self) -> &mut O {
         &mut self.base_optimizer
     }
 
@@ -74,9 +76,39 @@ impl Sam {
         restore?;
         second_pass?;
 
-        self.base_optimizer.step();
+        self.base_optimizer.step()?;
         Ok(loss)
     }
+}
+
+impl<O: GradientOptimizer + Optimizer> Optimizer for Sam<O> {
+    type State = SamState<O::State>;
+
+    fn state_dict(&self) -> Result<Self::State> {
+        Ok(SamState {
+            config: self.config,
+            base_optimizer: self.base_optimizer.state_dict()?,
+        })
+    }
+
+    fn load_state_dict(&mut self, state: &Self::State) -> Result<()> {
+        validate_config(state.config)?;
+        self.base_optimizer.load_state_dict(&state.base_optimizer)?;
+        self.config = state.config;
+        Ok(())
+    }
+}
+
+fn validate_config(config: SamConfig) -> Result<()> {
+    ensure!(
+        config.rho.is_finite() && config.rho >= 0.0,
+        "SAM rho must be finite and non-negative"
+    );
+    ensure!(
+        config.perturb_eps.is_finite() && config.perturb_eps >= 0.0,
+        "SAM perturbation epsilon must be finite and non-negative"
+    );
+    Ok(())
 }
 
 /// Holds exact copies so restoring parameters does not incur rounding error.
@@ -169,5 +201,54 @@ impl Drop for Perturbation {
         for (param, original) in &mut self.saved {
             let _ = param.f_copy_(original);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torch::optim::muon::{Muon, MuonConfig};
+    use tch::Device;
+
+    #[test]
+    fn sam_with_muon_resumes_the_next_update() -> Result<()> {
+        let weights = Tensor::f_ones([2, 3], (Kind::Float, Device::Cpu))?.set_requires_grad(true);
+        let mut optimizer = Sam::new(
+            Muon::new([weights.shallow_clone()], MuonConfig::default())?,
+            SamConfig {
+                rho: 0.1,
+                ..Default::default()
+            },
+        )?;
+        let loss = |weights: &Tensor| Ok(weights.f_square()?.f_sum(Kind::Float)?);
+        let _ = optimizer.step(|| loss(&weights))?;
+
+        let mut state = optimizer.state_dict()?;
+        let buffer = state.base_optimizer.momentum_buffers[0].as_ref().unwrap();
+        assert!(buffer.f_norm()?.f_double_value(&[])? > 0.0);
+
+        let restored_weights = weights.f_detach_copy()?.f_detach()?.set_requires_grad(true);
+        let mut restored = Sam::new(
+            Muon::new(
+                [restored_weights.shallow_clone()],
+                MuonConfig {
+                    lr: 0.1,
+                    ..Default::default()
+                },
+            )?,
+            SamConfig::default(),
+        )?;
+        restored.load_state_dict(&state)?;
+        assert_eq!(restored.state_dict()?.config.rho, 0.1);
+
+        // A failed import leaves the previously restored state in place.
+        state.base_optimizer.momentum_buffers[0] =
+            Some(Tensor::f_zeros([3, 2], (Kind::Float, Device::Cpu))?);
+        assert!(restored.load_state_dict(&state).is_err());
+
+        let _ = optimizer.step(|| loss(&weights))?;
+        let _ = restored.step(|| loss(&restored_weights))?;
+        assert!(weights.f_equal(&restored_weights)?);
+        Ok(())
     }
 }

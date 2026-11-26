@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use tch::{Kind, Tensor, nn, no_grad};
 
+use super::{GradientOptimizer, Optimizer};
+
 /// Shape-based scaling for the orthogonal update. Weight decay uses the base LR.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MuonLrAdjustment {
@@ -58,6 +60,13 @@ struct Parameter {
     momentum_buffer: Option<Tensor>,
 }
 
+/// Restore into an optimizer built with the same parameter order as the source.
+#[derive(Debug)]
+pub struct MuonState {
+    pub config: MuonConfig,
+    pub momentum_buffers: Vec<Option<Tensor>>,
+}
+
 /// Muon for dense matrix and convolution weights.
 ///
 /// Convolution weights are flattened to [output channels, remaining dimensions]
@@ -71,28 +80,7 @@ pub struct Muon {
 impl Muon {
     /// Takes the tensor handles of the weights to optimize.
     pub fn new(params: impl IntoIterator<Item = Tensor>, config: MuonConfig) -> Result<Self> {
-        validate_lr(config.lr)?;
-        ensure!(
-            config.weight_decay.is_finite() && config.weight_decay >= 0.0,
-            "Muon weight decay must be finite and non-negative"
-        );
-        ensure!(
-            (0.0..1.0).contains(&config.momentum),
-            "Muon momentum must be in [0, 1)"
-        );
-        ensure!(
-            (1..100).contains(&config.ns_steps),
-            "Muon Newton–Schulz steps must be between 1 and 99"
-        );
-        let (a, b, c) = config.ns_coefficients;
-        ensure!(
-            [a, b, c].into_iter().all(f64::is_finite),
-            "Muon Newton–Schulz coefficients must be finite"
-        );
-        ensure!(
-            config.eps.is_finite() && config.eps > 0.0,
-            "Muon epsilon must be finite and positive"
-        );
+        validate_config(config)?;
 
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
@@ -204,6 +192,108 @@ impl Muon {
             Ok(())
         })
     }
+}
+
+impl GradientOptimizer for Muon {
+    fn zero_grad(&mut self) {
+        Muon::zero_grad(self);
+    }
+
+    fn step(&mut self) -> Result<()> {
+        Muon::step(self)
+    }
+
+    fn trainable_variables(&self) -> Vec<Tensor> {
+        self.params
+            .iter()
+            .map(|param| param.tensor.shallow_clone())
+            .collect()
+    }
+}
+
+impl Optimizer for Muon {
+    type State = MuonState;
+
+    fn state_dict(&self) -> Result<Self::State> {
+        let momentum_buffers = self
+            .params
+            .iter()
+            .map(|param| {
+                param
+                    .momentum_buffer
+                    .as_ref()
+                    .map(Tensor::f_detach_copy)
+                    .transpose()
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(MuonState {
+            config: self.config,
+            momentum_buffers,
+        })
+    }
+
+    fn load_state_dict(&mut self, state: &Self::State) -> Result<()> {
+        validate_config(state.config)?;
+        ensure!(
+            state.momentum_buffers.len() == self.params.len(),
+            "Muon parameter count mismatch"
+        );
+        let buffers = self
+            .params
+            .iter()
+            .zip(&state.momentum_buffers)
+            .enumerate()
+            .map(|(index, (param, buffer))| -> Result<Option<Tensor>> {
+                let Some(buffer) = buffer else {
+                    return Ok(None);
+                };
+                ensure!(
+                    buffer.defined()
+                        && !buffer.is_sparse()
+                        && buffer.size() == param.tensor.size()
+                        && buffer.kind() == param.tensor.kind(),
+                    "invalid Muon momentum buffer for parameter {index}"
+                );
+                Ok(Some(
+                    buffer
+                        .f_detach()?
+                        .f_detach_copy()?
+                        .f_to_device(param.tensor.device())?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.config = state.config;
+        for (param, buffer) in self.params.iter_mut().zip(buffers) {
+            param.momentum_buffer = buffer;
+        }
+        Ok(())
+    }
+}
+
+fn validate_config(config: MuonConfig) -> Result<()> {
+    validate_lr(config.lr)?;
+    ensure!(
+        config.weight_decay.is_finite() && config.weight_decay >= 0.0,
+        "Muon weight decay must be finite and non-negative"
+    );
+    ensure!(
+        (0.0..1.0).contains(&config.momentum),
+        "Muon momentum must be in [0, 1)"
+    );
+    ensure!(
+        (1..100).contains(&config.ns_steps),
+        "Muon Newton–Schulz steps must be between 1 and 99"
+    );
+    let (a, b, c) = config.ns_coefficients;
+    ensure!(
+        [a, b, c].into_iter().all(f64::is_finite),
+        "Muon Newton–Schulz coefficients must be finite"
+    );
+    ensure!(
+        config.eps.is_finite() && config.eps > 0.0,
+        "Muon epsilon must be finite and positive"
+    );
+    Ok(())
 }
 
 fn validate_lr(lr: f64) -> Result<()> {
