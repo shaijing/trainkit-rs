@@ -1,0 +1,3 @@
+[env]
+# Keep generated PTX and LLVM IR with the other build artifacts.
+CUDA_OXIDE_PTX_DIR = "target/cuda-oxide"
