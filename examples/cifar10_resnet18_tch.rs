@@ -13,6 +13,7 @@ use rivet_vision::sample::image::ImageBatch;
 use tch::nn::{self, ModuleT, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
 use tracing::info;
+use tracing_subscriber::fmt::time::ChronoLocal;
 
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;
@@ -167,7 +168,10 @@ fn resnet18(path: &nn::Path<'_>) -> nn::SequentialT {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    tracing_subscriber::fmt().with_target(false).init();
+    tracing_subscriber::fmt()
+        .with_timer(ChronoLocal::new("[%Y-%m-%d %H:%M:%S%.3f %:z]".into()))
+        .with_target(false)
+        .init();
     ensure!(args.epochs > 0, "--epochs must be positive");
     ensure!(args.batch_size > 0, "--batch-size must be positive");
     ensure!(args.workers > 0, "--workers must be positive");

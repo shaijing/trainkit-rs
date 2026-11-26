@@ -13,7 +13,7 @@ rivet-data = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main" 
 rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = ["blas"] }
 tch = "0.26"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["chrono"] }
 
 [build-dependencies]
 cc = "1"
