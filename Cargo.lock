@@ -828,27 +828,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "can"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "clap",
- "cuda-core",
- "cuda-device",
- "cuda-host",
- "rivet-data",
- "rivet-vision",
- "safetensors",
- "serde",
- "serde_json",
- "tch",
- "tempfile",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6443,6 +6422,27 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "trainkit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "clap",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+ "rivet-data",
+ "rivet-vision",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tch",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

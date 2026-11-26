@@ -1,19 +1,19 @@
 [project]
-name = "can"
+name = "trainkit"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "shaijing", email = "lingyu.lynn@outlook.com" }]
 dependencies = [
-    "pytorch-optimizer>=4.1.1",
-    "safetensors>=0.8.0",
-    "torch==2.13",
-    "transformers>=5.24.1",
+  "pytorch-optimizer>=4.1.1",
+  "safetensors>=0.8.0",
+  "torch==2.13",
+  "transformers>=5.24.1",
 ]
 
 [project.scripts]
-can = "can:main"
+trainkit = "trainkit:main"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
@@ -32,6 +32,4 @@ torch = { index = "pytorch-cu130" }
 torchvision = { index = "pytorch-cu130" }
 
 [dependency-groups]
-dev = [
-    "numpy>=2.5.5",
-]
+dev = ["numpy>=2.5.5"]

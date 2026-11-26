@@ -54,7 +54,7 @@
 
 namespace {
 using at::Tensor;
-using can::foreach::run;
+using trainkit::foreach::run;
 
 // Keep this in sync with Op in bridge.rs.
 enum class Op : std::uint8_t {

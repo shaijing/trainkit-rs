@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use can::torch::amp::autocast;
-use can::torch::models::resnet::resnet18_c;
-use can::torch::optim::lr_scheduler::{LrScheduler, Schedule};
-use can::torch::optim::sgd::{Sgd, SgdConfig};
+use trainkit::torch::amp::autocast;
+use trainkit::torch::models::resnet::resnet18_c;
+use trainkit::torch::optim::lr_scheduler::{LrScheduler, Schedule};
+use trainkit::torch::optim::sgd::{Sgd, SgdConfig};
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};

@@ -1,7 +1,7 @@
 use std::{ffi::c_void, ptr};
 
 use anyhow::{Result, ensure};
-use can::kernels::tensor_add;
+use trainkit::kernels::tensor_add;
 use cuda_core::{CudaContext, CudaStream, launch_kernel_on_stream, module::Function};
 use tch::{Cuda, Device, Kind, Tensor};
 
@@ -13,7 +13,7 @@ fn main() -> Result<()> {
     // This example and LibTorch both use stream zero on the main thread.
     let ctx = CudaContext::new(DEVICE)?;
     let stream = ctx.default_stream();
-    // SAFETY: cargo oxide embeds the device module from the can library.
+    // SAFETY: cargo oxide embeds the device module from the trainkit library.
     let module = unsafe { tensor_add::load(&ctx)? };
     let add = module.as_cuda_module().load_function("tensor_add")?;
 

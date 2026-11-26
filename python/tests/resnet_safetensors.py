@@ -37,7 +37,7 @@ def main() -> None:
     with torch.inference_mode():
         logits = model(inputs)
 
-    with TemporaryDirectory(prefix="can-resnet-") as directory:
+    with TemporaryDirectory(prefix="trainkit-resnet-") as directory:
         directory = Path(directory)
         weights = directory / "model.safetensors"
         expected = directory / "expected.safetensors"

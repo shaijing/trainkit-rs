@@ -34,33 +34,6 @@ wheels = [
 ]
 
 [[package]]
-name = "can"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "pytorch-optimizer" },
-    { name = "safetensors" },
-    { name = "torch" },
-    { name = "transformers" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "numpy" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "pytorch-optimizer", specifier = ">=4.1.1" },
-    { name = "safetensors", specifier = ">=0.8.0" },
-    { name = "torch", specifier = "==2.13", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "transformers", specifier = ">=5.24.1" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "numpy", specifier = ">=2.5.5" }]
-
-[[package]]
 name = "click"
 version = "8.5.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1062,6 +1035,33 @@ sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324da
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl", hash = "sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73", size = 80199, upload-time = "2026-09-11T07:25:14.599Z" },
 ]
+
+[[package]]
+name = "trainkit"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "pytorch-optimizer" },
+    { name = "safetensors" },
+    { name = "torch" },
+    { name = "transformers" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pytorch-optimizer", specifier = ">=4.1.1" },
+    { name = "safetensors", specifier = ">=0.8.0" },
+    { name = "torch", specifier = "==2.13", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "transformers", specifier = ">=5.24.1" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "numpy", specifier = ">=2.5.5" }]
 
 [[package]]
 name = "transformers"

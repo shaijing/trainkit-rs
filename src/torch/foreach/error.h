@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <exception>
 
-namespace can::foreach {
+namespace trainkit::foreach {
 inline thread_local char error[2048];
 
 template <typename F>

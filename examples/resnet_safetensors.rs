@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use can::torch::models::resnet::resnet18_c;
+use trainkit::torch::models::resnet::resnet18_c;
 use clap::Parser;
 use tch::{Device, Tensor, nn, nn::ModuleT};
 

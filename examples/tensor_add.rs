@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use can::kernels::tensor_add;
+use trainkit::kernels::tensor_add;
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
 
 fn main() -> Result<()> {

@@ -15,8 +15,8 @@ use tch::{Device, Tensor};
 
 use super::{Optimizer, lr_scheduler::SchedulerState};
 
-const METADATA_KEY: &str = "can.training_state";
-const EMPTY_MARKER: &str = "can.empty_optimizer";
+const METADATA_KEY: &str = "trainkit.training_state";
+const EMPTY_MARKER: &str = "trainkit.empty_optimizer";
 const VERSION: u32 = 1;
 
 /// Converts an optimizer state to serializable metadata and named tensor data.

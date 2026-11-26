@@ -1,5 +1,5 @@
 [package]
-name = "can"
+name = "trainkit"
 version = "0.1.0"
 edition = "2024"
 
@@ -10,7 +10,9 @@ cuda-core = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-core" }
 cuda-device = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-device" }
 cuda-host = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-host" }
 rivet-data = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main" }
-rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = ["blas"] }
+rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = [
+  "blas",
+] }
 safetensors = "0.3.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
