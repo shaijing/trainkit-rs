@@ -82,9 +82,9 @@ fn projection(
 ) -> Option<nn::SequentialT> {
     (stride != 1 || input != output).then(|| {
         nn::seq_t()
-            .add(conv(path / "downsample" / "0", input, output, 1, stride, 0))
+            .add(conv(path / "shortcut" / "0", input, output, 1, stride, 0))
             .add(nn::batch_norm2d(
-                path / "downsample" / "1",
+                path / "shortcut" / "1",
                 output,
                 Default::default(),
             ))
