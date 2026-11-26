@@ -1,4 +1,6 @@
-use tch::{Tensor, nn, nn::ModuleT, no_grad};
+use tch::{Kind, Tensor, nn, nn::ModuleT, no_grad};
+
+use crate::torch::flash_attention::{flash_attn, flash_attn_qkv_packed};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VitConfig {
@@ -92,34 +94,68 @@ enum Attention {
 }
 
 impl Attention {
-    fn forward(&self, input: &Tensor, heads: i64, dropout: f64, train: bool) -> Tensor {
+    fn forward(
+        &self,
+        input: &Tensor,
+        heads: i64,
+        dropout: f64,
+        train: bool,
+        oxide: bool,
+    ) -> Tensor {
         let (batch, tokens, dim) = input.size3().unwrap();
         let head_dim = dim / heads;
-        // unflatten preserves strides when splitting packed QKV, including empty batches.
-        let split_heads = |x: Tensor| x.unflatten(-1, [heads, head_dim]).transpose(1, 2);
+        let flash_supported = |projection: &Tensor| {
+            oxide
+                && projection.device().is_cuda()
+                && matches!(projection.kind(), Kind::Half | Kind::BFloat16)
+                && (8..=256).contains(&head_dim)
+                && head_dim % 8 == 0
+        };
+        let split_heads = |x: Tensor| x.unflatten(-1, [heads, head_dim]);
         let merge_heads = |x: Tensor| x.transpose(1, 2).contiguous().view([batch, tokens, dim]);
         match self {
             Self::Separate { q, k, v, out } => {
                 let q = split_heads(input.apply(q));
                 let k = split_heads(input.apply(k));
                 let v = split_heads(input.apply(v));
-                let scores = q.matmul(&k.transpose(-2, -1)) / (head_dim as f64).sqrt();
-                let weights = scores.softmax(-1, None).dropout(dropout, train);
-                merge_heads(weights.matmul(&v)).apply(out)
+                let attended = if flash_supported(&q) && (!train || dropout == 0.0) {
+                    let (output, _) =
+                        flash_attn(&q, &k, &v, Default::default(), Default::default())
+                            .expect("ViT CUDA Oxide attention failed");
+                    output.view([batch, tokens, dim])
+                } else {
+                    let q = q.transpose(1, 2);
+                    let k = k.transpose(1, 2);
+                    let v = v.transpose(1, 2);
+                    let scores = q.matmul(&k.transpose(-2, -1)) / (head_dim as f64).sqrt();
+                    let weights = scores.softmax(-1, None).dropout(dropout, train);
+                    merge_heads(weights.matmul(&v))
+                };
+                attended.apply(out)
             }
             Self::Packed { weight, bias, out } => {
-                let qkv = input.linear(weight, Some(bias)).chunk(3, -1);
-                let attended = Tensor::scaled_dot_product_attention(
-                    &split_heads(qkv[0].shallow_clone()),
-                    &split_heads(qkv[1].shallow_clone()),
-                    &split_heads(qkv[2].shallow_clone()),
-                    None::<&Tensor>,
-                    0.0,
-                    false,
-                    None,
-                    false,
-                );
-                merge_heads(attended).apply(out)
+                let projection = input.linear(weight, Some(bias));
+                let attended = if flash_supported(&projection) {
+                    let qkv = projection.unflatten(-1, [3, heads, head_dim]);
+                    let (output, _) =
+                        flash_attn_qkv_packed(&qkv, Default::default(), Default::default())
+                            .expect("ViT CUDA Oxide packed attention failed");
+                    output.view([batch, tokens, dim])
+                } else {
+                    let qkv = projection.chunk(3, -1);
+                    let attended = Tensor::scaled_dot_product_attention(
+                        &split_heads(qkv[0].shallow_clone()).transpose(1, 2),
+                        &split_heads(qkv[1].shallow_clone()).transpose(1, 2),
+                        &split_heads(qkv[2].shallow_clone()).transpose(1, 2),
+                        None::<&Tensor>,
+                        0.0,
+                        false,
+                        None,
+                        false,
+                    );
+                    merge_heads(attended)
+                };
+                attended.apply(out)
             }
         }
         .dropout(dropout, train)
@@ -186,13 +222,14 @@ impl EncoderLayer {
         }
     }
 
-    fn forward(&self, input: &Tensor, config: VitConfig, train: bool) -> Tensor {
+    fn forward(&self, input: &Tensor, config: VitConfig, train: bool, oxide: bool) -> Tensor {
         let x = input
             + self.attention.forward(
                 &input.apply(&self.ln1),
                 config.num_heads,
                 config.dropout,
                 train,
+                oxide,
             );
         let y = x
             .apply(&self.ln2)
@@ -208,6 +245,7 @@ impl EncoderLayer {
 #[derive(Debug)]
 pub struct VisionTransformer {
     config: VitConfig,
+    flash_attention: bool,
     patch_embed: nn::Conv2D,
     class_token: Tensor,
     pos_embed: Tensor,
@@ -305,6 +343,7 @@ impl VisionTransformer {
         };
         Self {
             config,
+            flash_attention: false,
             patch_embed,
             class_token,
             pos_embed,
@@ -321,6 +360,13 @@ impl VisionTransformer {
                 },
             ),
         }
+    }
+
+    /// Enable CUDA Oxide attention for supported low-precision projections.
+    /// Separate attention with training-time attention dropout uses tch.
+    pub fn with_flash_attention(mut self) -> Self {
+        self.flash_attention = true;
+        self
     }
 
     /// Returns classification logits and the normalized class-token features.
@@ -340,7 +386,7 @@ impl VisionTransformer {
         let mut tokens = (Tensor::cat(&[class_token, patches], 1) + &self.pos_embed)
             .dropout(self.config.dropout, train);
         for layer in &self.encoder_layers {
-            tokens = layer.forward(&tokens, self.config, train);
+            tokens = layer.forward(&tokens, self.config, train, self.flash_attention);
         }
         let features = tokens.apply(&self.ln).select(1, 0);
         (features.apply(&self.fc), features)

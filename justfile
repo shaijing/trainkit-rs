@@ -30,7 +30,7 @@ run-oxide example *args:
 
     {{tch_env}}
     cargo oxide build -- --release --target-dir target --example "$example"
-    if [[ "$example" == tensor_add_tch ]]; then
+    if [[ "$example" == tensor_add_tch || "$example" == flash_attention_tch ]]; then
         export LD_PRELOAD="$torch_preload"
     fi
     exec "target/release/examples/$example" "$@"
