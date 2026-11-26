@@ -1,9 +1,10 @@
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use tch::{Device, Tensor};
 
 use super::{adam::AdamOptions, sgd::SgdConfig};
+use crate::torch::foreach::check_error;
 
 pub(super) fn enabled(setting: Option<bool>, device: Device) -> bool {
     setting.unwrap_or(matches!(device, Device::Cuda(_)))
@@ -83,15 +84,6 @@ unsafe extern "C" {
     ) -> *const c_char;
 }
 
-fn check_error(error: *const c_char) -> Result<()> {
-    if !error.is_null() {
-        // The bridge keeps the error string in thread-local storage.
-        let message = unsafe { CStr::from_ptr(error) }.to_string_lossy();
-        bail!("ATen foreach: {message}");
-    }
-    Ok(())
-}
-
 /// The tensors referenced by every item must remain alive through the call.
 pub(super) unsafe fn sgd(items: &[SgdItem], config: SgdConfig) -> Result<()> {
     let error = unsafe {
@@ -106,7 +98,7 @@ pub(super) unsafe fn sgd(items: &[SgdItem], config: SgdConfig) -> Result<()> {
             config.maximize,
         )
     };
-    check_error(error)
+    unsafe { check_error(error) }
 }
 
 /// The tensors referenced by every item must remain alive through the call.
@@ -128,5 +120,5 @@ pub(super) unsafe fn adam<const DECOUPLED: bool>(
             config.maximize,
         )
     };
-    check_error(error)
+    unsafe { check_error(error) }
 }

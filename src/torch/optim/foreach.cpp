@@ -143,3 +143,59 @@ extern "C" const char* can_adam_foreach(
         at::_foreach_addcdiv_(params, means, denom, step_sizes);
     });
 }
+
+enum class BinaryOp : std::uint8_t { Add, Mul, Div };
+
+extern "C" const char* can_tensor_foreach_binary(
+    BinaryOp op, const Tensor* const* lhs, const Tensor* const* rhs,
+    Tensor* const* output, std::size_t count, double scalar
+) noexcept {
+    return run([&] {
+        std::vector<Tensor> left, right, result;
+        left.reserve(count);
+        if (rhs != nullptr) {
+            right.reserve(count);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            left.push_back(*lhs[i]);
+            if (rhs != nullptr) {
+                right.push_back(*rhs[i]);
+            }
+        }
+        switch (op) {
+            case BinaryOp::Add:
+                if (output != nullptr) {
+                    result = rhs ? at::_foreach_add(left, right, scalar)
+                                 : at::_foreach_add(left, scalar);
+                } else if (rhs) {
+                    at::_foreach_add_(left, right, scalar);
+                } else {
+                    at::_foreach_add_(left, scalar);
+                }
+                break;
+            case BinaryOp::Mul:
+                if (output != nullptr) {
+                    result = rhs ? at::_foreach_mul(left, right)
+                                 : at::_foreach_mul(left, scalar);
+                } else if (rhs) {
+                    at::_foreach_mul_(left, right);
+                } else {
+                    at::_foreach_mul_(left, scalar);
+                }
+                break;
+            case BinaryOp::Div:
+                if (output != nullptr) {
+                    result = rhs ? at::_foreach_div(left, right)
+                                 : at::_foreach_div(left, scalar);
+                } else if (rhs) {
+                    at::_foreach_div_(left, right);
+                } else {
+                    at::_foreach_div_(left, scalar);
+                }
+                break;
+        }
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            *output[i] = std::move(result[i]);
+        }
+    });
+}
