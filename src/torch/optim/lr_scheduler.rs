@@ -9,6 +9,15 @@ use std::f64::consts::PI;
 use anyhow::{Result, ensure};
 use tch::nn;
 
+/// Captures and restores a scheduler's progress between training updates.
+/// Call the scheduler's `apply` method after loading to update the optimizer.
+pub trait SchedulerState {
+    type State;
+
+    fn state_dict(&self) -> Result<Self::State>;
+    fn load_state_dict(&mut self, state: &Self::State) -> Result<()>;
+}
+
 /// Closed-form schedules evaluated against each parameter group's base rate.
 #[derive(Debug, Clone)]
 pub enum Schedule {
@@ -71,6 +80,14 @@ pub struct LrScheduler {
     step_index: u64,
 }
 
+/// The current rates can be recomputed from this state.
+#[derive(Debug, Clone)]
+pub struct LrSchedulerState {
+    pub schedule: Schedule,
+    pub base_lrs: Vec<f64>,
+    pub step_index: u64,
+}
+
 impl LrScheduler {
     pub fn new(schedule: Schedule, base_lrs: impl Into<Vec<f64>>) -> Result<Self> {
         let base_lrs = base_lrs.into();
@@ -115,6 +132,29 @@ impl LrScheduler {
     /// For SAM, pass its base optimizer.
     pub fn apply(&self, optimizer: &mut nn::Optimizer) {
         apply_group_lrs(optimizer, self.last_lrs());
+    }
+}
+
+impl SchedulerState for LrScheduler {
+    type State = LrSchedulerState;
+
+    fn state_dict(&self) -> Result<Self::State> {
+        Ok(LrSchedulerState {
+            schedule: self.schedule.clone(),
+            base_lrs: self.base_lrs.clone(),
+            step_index: self.step_index,
+        })
+    }
+
+    fn load_state_dict(&mut self, state: &Self::State) -> Result<()> {
+        ensure!(
+            state.base_lrs.len() == self.base_lrs.len(),
+            "scheduler parameter group count mismatch"
+        );
+        let mut restored = Self::new(state.schedule.clone(), state.base_lrs.clone())?;
+        restored.set_step(state.step_index);
+        *self = restored;
+        Ok(())
     }
 }
 
@@ -317,6 +357,17 @@ pub struct ReduceLrOnPlateau {
     cooldown_remaining: u64,
 }
 
+/// Metric history, rates, and configuration required to resume plateau detection.
+#[derive(Debug, Clone)]
+pub struct ReduceLrOnPlateauState {
+    pub config: PlateauConfig,
+    pub last_lrs: Vec<f64>,
+    pub min_lrs: Vec<f64>,
+    pub best: Option<f64>,
+    pub bad_epochs: u64,
+    pub cooldown_remaining: u64,
+}
+
 impl ReduceLrOnPlateau {
     /// Supply one minimum rate per parameter group, in group-index order.
     pub fn new(
@@ -402,9 +453,98 @@ impl ReduceLrOnPlateau {
     }
 }
 
+impl SchedulerState for ReduceLrOnPlateau {
+    type State = ReduceLrOnPlateauState;
+
+    fn state_dict(&self) -> Result<Self::State> {
+        Ok(ReduceLrOnPlateauState {
+            config: self.config,
+            last_lrs: self.last_lrs.clone(),
+            min_lrs: self.min_lrs.clone(),
+            best: self.best,
+            bad_epochs: self.bad_epochs,
+            cooldown_remaining: self.cooldown_remaining,
+        })
+    }
+
+    fn load_state_dict(&mut self, state: &Self::State) -> Result<()> {
+        ensure!(
+            state.last_lrs.len() == self.last_lrs.len(),
+            "scheduler parameter group count mismatch"
+        );
+        let mut restored = Self::new(state.config, state.last_lrs.clone(), state.min_lrs.clone())?;
+        ensure!(
+            state.best.is_none_or(f64::is_finite),
+            "best metric must be finite"
+        );
+        ensure!(
+            state.bad_epochs <= state.config.patience,
+            "invalid bad epoch count"
+        );
+        ensure!(
+            state.cooldown_remaining <= state.config.cooldown
+                && (state.cooldown_remaining == 0 || state.bad_epochs == 0),
+            "invalid cooldown state"
+        );
+        restored.best = state.best;
+        restored.bad_epochs = state.bad_epochs;
+        restored.cooldown_remaining = state.cooldown_remaining;
+        *self = restored;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cosine_restores_step_and_recomputes_group_rates() -> Result<()> {
+        let mut original = LrScheduler::new(
+            Schedule::CosineAnnealing {
+                steps: 8,
+                min_lr: 0.01,
+            },
+            [0.1, 0.2],
+        )?;
+        original.set_step(3);
+        let mut restored = LrScheduler::new(Schedule::Exponential { gamma: 0.9 }, [0.3, 0.4])?;
+        let mut state = original.state_dict()?;
+        restored.load_state_dict(&state)?;
+        assert_eq!(restored.step_index(), 3);
+        assert_eq!(restored.last_lrs(), original.last_lrs());
+
+        state.base_lrs.pop();
+        assert!(restored.load_state_dict(&state).is_err());
+        assert_eq!(restored.step(), original.step());
+        Ok(())
+    }
+
+    #[test]
+    fn plateau_restores_cooldown_and_metric_history() -> Result<()> {
+        let config = PlateauConfig {
+            patience: 1,
+            cooldown: 2,
+            ..Default::default()
+        };
+        let mut original = ReduceLrOnPlateau::new(config, [1.0], [0.0])?;
+        for metric in [1.0, 2.0, 2.0] {
+            original.step(metric);
+        }
+        let mut restored = ReduceLrOnPlateau::new(PlateauConfig::default(), [1.0], [0.0])?;
+        let state = original.state_dict()?;
+        assert_eq!(state.cooldown_remaining, 2);
+        restored.load_state_dict(&state)?;
+        let mut invalid = state;
+        invalid.best = Some(f64::NAN);
+        assert!(restored.load_state_dict(&invalid).is_err());
+
+        for metric in [2.0, 2.0, 2.0, 2.0] {
+            assert_eq!(restored.step(metric), original.step(metric));
+        }
+        assert_rates(restored.last_lrs(), &[0.01]);
+        Ok(())
+    }
 
     fn assert_rates(actual: &[f64], expected: &[f64]) {
         assert_eq!(actual.len(), expected.len());
