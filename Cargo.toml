@@ -3,14 +3,6 @@ name = "can"
 version = "0.1.0"
 edition = "2024"
 
-[[example]]
-name = "cifar10_resnet18_tch"
-required-features = ["tch"]
-
-[[example]]
-name = "tensor_add_tch"
-required-features = ["tch"]
-
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -19,7 +11,7 @@ cuda-device = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-
 cuda-host = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-host" }
 rivet-data = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main" }
 rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = ["blas"] }
-tch = { version = "0.26", optional = true }
+tch = "0.26"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 

@@ -16,7 +16,7 @@ run-tch *args:
     #!/usr/bin/env bash
     set -euo pipefail
     {{tch_env}}
-    exec cargo run --features tch --config "target.'cfg(target_os = \"linux\")'.runner=['env','LD_PRELOAD=$torch_preload']" "$@"
+    exec cargo run --config "target.'cfg(target_os = \"linux\")'.runner=['env','LD_PRELOAD=$torch_preload']" "$@"
 
 # Build and run an example that embeds a CUDA Oxide kernel.
 run-oxide example *args:
@@ -28,12 +28,8 @@ run-oxide example *args:
         shift
     fi
 
-    features=()
-    if [[ "$example" == tensor_add_tch ]]; then
-        {{tch_env}}
-        features=(--features tch)
-    fi
-    cargo oxide build -- --release --target-dir target --example "$example" "${features[@]}"
+    {{tch_env}}
+    cargo oxide build -- --release --target-dir target --example "$example"
     if [[ "$example" == tensor_add_tch ]]; then
         export LD_PRELOAD="$torch_preload"
     fi
