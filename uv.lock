@@ -7,6 +7,7 @@ name = "can"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "pytorch-optimizer" },
     { name = "safetensors" },
     { name = "torch" },
 ]
@@ -18,6 +19,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "pytorch-optimizer", specifier = ">=4.1.1" },
     { name = "safetensors", specifier = ">=0.8.0" },
     { name = "torch", specifier = "==2.13", index = "https://download.pytorch.org/whl/cu130" },
 ]
@@ -460,6 +462,19 @@ source = { registry = "https://pypi.org/simple" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c2/f3/d86c845465a2723ad7e1e5c36dcd75ddb82898b3f53be47ebd429fb2fa5d/nvidia_nvtx-13.0.85-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:4936d1d6780fbe68db454f5e72a42ff64d1fd6397df9f363ae786930fd5c1cd4", size = 148047, upload-time = "2025-09-04T08:29:01.761Z" },
     { url = "https://files.pythonhosted.org/packages/a8/64/3708a90d1ebe202ffdeb7185f878a3c84d15c2b2c31858da2ce0583e2def/nvidia_nvtx-13.0.85-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:cb7780edb6b14107373c835bf8b72e7a178bac7367e23da7acb108f973f157a6", size = 148878, upload-time = "2025-09-04T08:28:53.627Z" },
+]
+
+[[package]]
+name = "pytorch-optimizer"
+version = "4.1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "torch" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b2/28/452363c294bdadfd0bd0ce3155ba577c149648121be24a5bbc4ed66946e2/pytorch_optimizer-4.1.1.tar.gz", hash = "sha256:3bda60f44f26d55d5e5bd81f6be9b1a9a0706bf5a623ec576fd27acc547d586d", size = 13727158, upload-time = "2026-11-18T10:52:42.652Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/88/cfb45f5671ef5f26e6271bfd2a0e35f087cf68c4ade3e513fc8adb04262c/pytorch_optimizer-4.1.1-py3-none-any.whl", hash = "sha256:32edefe9d123fbad34ca827f6fdd3cdf7df783649d01dbdb2c2c882ec64c4c0e", size = 393532, upload-time = "2026-11-18T10:52:40.046Z" },
 ]
 
 [[package]]

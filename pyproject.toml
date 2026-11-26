@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "shaijing", email = "lingyu.lynn@outlook.com" }]
 dependencies = [
+    "pytorch-optimizer>=4.1.1",
     "safetensors>=0.8.0",
     "torch==2.13",
 ]
