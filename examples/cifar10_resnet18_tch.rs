@@ -1,5 +1,6 @@
 //! Train CIFAR-10 ResNet-18 with tch SGD and Rivet Lance data loading.
 
+use std::f64::consts::PI;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -37,8 +38,12 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 128)]
     batch_size: usize,
+    /// Initial learning rate for cosine annealing.
     #[arg(long, default_value_t = 0.01)]
     lr: f64,
+    /// Lower bound for the cosine learning rate.
+    #[arg(long, default_value_t = 0.0)]
+    min_lr: f64,
     /// Use the CUDA device at this index.
     #[arg(long)]
     cuda: Option<usize>,
@@ -86,6 +91,10 @@ fn main() -> Result<()> {
     ensure!(
         args.lr.is_finite() && args.lr > 0.,
         "--lr must be finite and positive"
+    );
+    ensure!(
+        args.min_lr.is_finite() && (0.0..=args.lr).contains(&args.min_lr),
+        "--min-lr must be finite and between 0 and --lr"
     );
     let device = match args.cuda {
         Some(index) => {
@@ -148,6 +157,7 @@ fn main() -> Result<()> {
         epochs,
         batch_size = args.batch_size,
         learning_rate = args.lr,
+        min_lr = args.min_lr,
         shuffle_seed = args.shuffle_seed,
         smoke = args.smoke,
         workers = args.workers,
@@ -159,7 +169,11 @@ fn main() -> Result<()> {
     let training_start = Instant::now();
     for epoch in 1..=epochs {
         let epoch_start = Instant::now();
-        info!(epoch, epochs, "Starting epoch");
+        let progress = (epoch - 1) as f64 / epochs as f64;
+        let cosine_weight = 0.5 * (1.0 + (PI * progress).cos());
+        let learning_rate = args.min_lr + (args.lr - args.min_lr) * cosine_weight;
+        optimizer.set_lr(learning_rate);
+        info!(epoch, epochs, learning_rate, "Starting epoch");
         let mut train_loader = train.clone().epoch((epoch - 1) as u64);
         if args.smoke {
             train_loader = train_loader.take(args.batch_size);
