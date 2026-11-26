@@ -1,6 +1,3 @@
-[build]
-rustc-wrapper = "sccache"
-
 [target.'cfg(target_os = "linux")']
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
