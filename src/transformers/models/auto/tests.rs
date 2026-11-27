@@ -1,10 +1,17 @@
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+};
+
+use anyhow::{Context, Result, ensure};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tch::{Kind, Tensor, no_grad_guard};
+use serde_json::{Value, json};
+use tch::{Device, Kind, Tensor, nn, no_grad_guard};
 
 use super::*;
+use crate::transformers::models::{bert::BertConfig, gpt2::Gpt2Config};
 
 fn gpt2() -> Gpt2Config {
     Gpt2Config {
@@ -911,5 +918,59 @@ fn tokenizer_registry_supports_custom_classes_without_modifying_auto_dispatch() 
             .get_ids(),
         expected
     );
+    Ok(())
+}
+
+#[test]
+fn model_family_registration_is_selective_and_atomic() -> Result<()> {
+    use crate::transformers::models::{bert, gpt2};
+
+    let mut registry = AutoRegistry::empty();
+    registry.register(bert::REGISTRATION)?;
+    assert!(
+        registry
+            .config_for_model("bert", Default::default())
+            .is_ok()
+    );
+    assert!(
+        registry
+            .config_for_model("gpt2", Default::default())
+            .is_err()
+    );
+    assert!(registry.register(bert::REGISTRATION).is_err());
+    registry.register(gpt2::REGISTRATION)?;
+    assert!(
+        registry
+            .config_for_model("gpt2", Default::default())
+            .is_ok()
+    );
+
+    let invalid = ModelRegistration {
+        model_type: TinyConfig::MODEL_TYPE,
+        register: |registry| {
+            registry.register_config::<TinyConfig>()?;
+            anyhow::bail!("intentional registration error")
+        },
+    };
+    assert!(registry.register(invalid).is_err());
+    assert!(
+        registry
+            .config_for_model(
+                TinyConfig::MODEL_TYPE,
+                json!({"multiplier":2.0}).as_object().unwrap().clone()
+            )
+            .is_err()
+    );
+    let mut custom = AutoRegistry::default();
+    custom.register(ModelRegistration {
+        model_type: TinyConfig::MODEL_TYPE,
+        register: |registry| {
+            registry.register_config::<TinyConfig>()?;
+            registry.register_model(TinyModel::new, None)
+        },
+    })?;
+    let json = json!({"model_type": TinyConfig::MODEL_TYPE, "multiplier":2.0});
+    assert!(custom.config_from_json(json.clone()).is_ok());
+    assert!(AutoRegistry::default().config_from_json(json).is_err());
     Ok(())
 }

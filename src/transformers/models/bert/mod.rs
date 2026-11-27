@@ -1,6 +1,8 @@
 //! BERT encoder and pooler with Hugging Face parameter names.
 
 mod config;
+mod registration;
+pub use registration::REGISTRATION;
 mod heads;
 #[cfg(test)]
 mod tests;
@@ -25,7 +27,6 @@ pub use heads::{
     BertForMaskedLm, BertForQuestionAnswering, BertForSequenceClassification,
     BertForTokenClassification,
 };
-pub(super) use heads::{masked_lm_checkpoint_alias, sequence_classifier_checkpoint_alias};
 
 fn normal(config: &BertConfig) -> nn::Init {
     nn::Init::Randn {
@@ -387,7 +388,7 @@ impl BertModel {
     }
 }
 
-pub(super) fn backbone_checkpoint_alias(name: &str) -> Option<String> {
+fn backbone_checkpoint_alias(name: &str) -> Option<String> {
     Some(format!("bert.{name}"))
 }
 

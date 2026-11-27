@@ -98,7 +98,7 @@ impl MaskedLanguageModel for BertForMaskedLm {
     }
 }
 
-pub(in crate::transformers::models) fn masked_lm_checkpoint_alias(name: &str) -> Option<String> {
+pub(super) fn masked_lm_checkpoint_alias(name: &str) -> Option<String> {
     match name {
         "cls.predictions.bias" => Some("cls.predictions.decoder.bias".into()),
         "bert.embeddings.word_embeddings.weight" => Some("cls.predictions.decoder.weight".into()),
@@ -220,9 +220,7 @@ impl SequenceClassificationModel for BertForSequenceClassification {
     }
 }
 
-pub(in crate::transformers::models) fn sequence_classifier_checkpoint_alias(
-    name: &str,
-) -> Option<String> {
+pub(super) fn sequence_classifier_checkpoint_alias(name: &str) -> Option<String> {
     name.strip_prefix("bert.").map(str::to_owned)
 }
 

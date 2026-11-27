@@ -1,6 +1,8 @@
 //! Decoder-only GPT-2 with Hugging Face parameter names and checkpoint layouts.
 
 mod config;
+mod registration;
+pub use registration::REGISTRATION;
 #[cfg(test)]
 mod tests;
 pub mod tokenization_gpt2;
@@ -360,11 +362,11 @@ impl BaseModel for Gpt2Model {
     }
 }
 
-pub(super) fn backbone_checkpoint_alias(name: &str) -> Option<String> {
+fn backbone_checkpoint_alias(name: &str) -> Option<String> {
     Some(format!("transformer.{name}"))
 }
 
-pub(super) fn lm_checkpoint_alias(name: &str) -> Option<String> {
+fn lm_checkpoint_alias(name: &str) -> Option<String> {
     name.strip_prefix("transformer.").map(str::to_owned)
 }
 

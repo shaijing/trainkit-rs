@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use super::AutoRegistry;
+use super::model_registry::builtin_models;
 
 /// A configuration registered under its Hugging Face model type.
 pub trait ModelConfig: Serialize + DeserializeOwned + fmt::Debug + Send + Sync + 'static {
@@ -92,7 +92,7 @@ impl AutoConfig {
 
     /// Loads `config.json` from a local directory or an explicit JSON file.
     pub fn from_pretrained(path: impl AsRef<Path>) -> Result<Self> {
-        AutoRegistry::default().load_config(path)
+        builtin_models().load_config(path)
     }
 
     pub fn from_source(source: &super::ModelSource) -> Result<Self> {
@@ -102,7 +102,7 @@ impl AutoConfig {
 
     /// Builds the registered configuration with the given model type.
     pub fn for_model(model_type: &str, fields: Map<String, Value>) -> Result<Self> {
-        AutoRegistry::default().config_for_model(model_type, fields)
+        builtin_models().config_for_model(model_type, fields)
     }
 
     /// Returns the loaded configuration and overrides that were not used.
@@ -110,7 +110,7 @@ impl AutoConfig {
         path: impl AsRef<Path>,
         overrides: Map<String, Value>,
     ) -> Result<(Self, Map<String, Value>)> {
-        AutoRegistry::default().load_config_with_overrides(path, overrides)
+        builtin_models().load_config_with_overrides(path, overrides)
     }
 
     pub fn model_type(&self) -> &str {

@@ -8,7 +8,8 @@ use tch::{Device, Kind, Tensor, nn};
 
 use crate::transformers::generation::{CachedCausalLmOutput, GenerationOptions, KvCache, generate};
 
-use super::{AutoConfig, AutoRegistry, LoadingInfo, LoadingPolicy, ModelSource, SnapshotAssets};
+use super::model_registry::builtin_models;
+use super::{AutoConfig, LoadingInfo, LoadingPolicy, ModelSource, SnapshotAssets};
 
 /// Options shared by the local pretrained model factories.
 #[derive(Debug, Clone)]
@@ -111,7 +112,7 @@ pub struct AutoModel {
 
 impl AutoModel {
     pub fn from_config(path: &nn::Path<'_>, config: &AutoConfig) -> Result<Self> {
-        AutoRegistry::default().build_model(path, config)
+        builtin_models().build_model(path, config)
     }
 
     pub fn from_pretrained(
@@ -125,7 +126,7 @@ impl AutoModel {
         directory: impl AsRef<Path>,
         options: AutoLoadOptions,
     ) -> Result<(nn::VarStore, Self)> {
-        AutoRegistry::default().load_model_with_options(directory, options)
+        builtin_models().load_model_with_options(directory, options)
     }
 
     /// Resolves a snapshot once and loads its model assets.
@@ -174,7 +175,7 @@ pub struct AutoModelForCausalLm {
 
 impl AutoModelForCausalLm {
     pub fn from_config(path: &nn::Path<'_>, config: &AutoConfig) -> Result<Self> {
-        AutoRegistry::default().build_causal_lm(path, config)
+        builtin_models().build_causal_lm(path, config)
     }
 
     pub fn from_pretrained(
@@ -188,7 +189,7 @@ impl AutoModelForCausalLm {
         directory: impl AsRef<Path>,
         options: AutoLoadOptions,
     ) -> Result<(nn::VarStore, Self)> {
-        AutoRegistry::default().load_causal_lm_with_options(directory, options)
+        builtin_models().load_causal_lm_with_options(directory, options)
     }
 
     /// Resolves a snapshot once and loads its model assets.
@@ -291,7 +292,7 @@ macro_rules! auto_task {
 
         impl $auto {
             pub fn from_config(path: &nn::Path<'_>, config: &AutoConfig) -> Result<Self> {
-                AutoRegistry::default().$build(path, config)
+                builtin_models().$build(path, config)
             }
 
             pub fn from_pretrained(
@@ -305,7 +306,7 @@ macro_rules! auto_task {
                 directory: impl AsRef<Path>,
                 options: AutoLoadOptions,
             ) -> Result<(nn::VarStore, Self)> {
-                AutoRegistry::default().$load(directory, options)
+                builtin_models().$load(directory, options)
             }
 
             /// Resolves a snapshot once and loads its model assets.

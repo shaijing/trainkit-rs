@@ -6,6 +6,7 @@ pub use models::auto::{
     AutoConfig, AutoLoadOptions, AutoModel, AutoModelForCausalLm, AutoModelForMaskedLm,
     AutoModelForQuestionAnswering, AutoModelForSequenceClassification,
     AutoModelForTokenClassification, AutoRegistry, AutoTokenizer, HubSnapshot, LoadingInfo,
-    LoadingPolicy, ModelSource, ResolvedSnapshot, SnapshotAssets, TOKENIZER_MAPPING_NAMES,
-    TokenizerRegistration, TokenizerRegistry, save_pretrained, save_pretrained_with_tokenizer,
+    LoadingPolicy, ModelRegistration, ModelSource, ResolvedSnapshot, SnapshotAssets,
+    TOKENIZER_MAPPING_NAMES, TokenizerRegistration, TokenizerRegistry, save_pretrained,
+    save_pretrained_with_tokenizer,
 };
