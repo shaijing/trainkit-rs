@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
 use anyhow::{Result, bail, ensure};
-use tch::Tensor;
+use tch::{Device, Tensor};
 
 use crate::torch::backends::SdpBackend;
 
@@ -54,6 +54,16 @@ struct RawFlashOptions {
     return_debug_mask: bool,
 }
 
+#[repr(C)]
+struct RawEfficientBackward {
+    grad_output: *const c_void,
+    output: *const c_void,
+    logsumexp: *const c_void,
+    philox_seed: *const c_void,
+    philox_offset: *const c_void,
+    grad_input_mask: [bool; 4],
+}
+
 unsafe extern "C" {
     fn trainkit_sdpa(
         input: &RawInputs,
@@ -78,6 +88,29 @@ unsafe extern "C" {
     fn trainkit_native_flash_attention_forward(
         input: &RawInputs,
         options: &RawFlashOptions,
+        descales: *const RawInputs,
+        out: *const *mut c_void,
+    ) -> *const c_char;
+    fn trainkit_sdpa_flash_cuda(
+        input: &RawInputs,
+        options: &RawSdpaOptions,
+        descales: *const RawInputs,
+        return_debug_mask: bool,
+        out: *const *mut c_void,
+        max_lengths: *mut i64,
+    ) -> *const c_char;
+    fn trainkit_sdpa_cudnn(
+        input: &RawInputs,
+        options: &RawSdpaOptions,
+        compute_logsumexp: bool,
+        return_debug_mask: bool,
+        out: *const *mut c_void,
+        max_lengths: *mut i64,
+    ) -> *const c_char;
+    fn trainkit_sdpa_efficient_backward(
+        input: &RawInputs,
+        options: &RawSdpaOptions,
+        saved: &RawEfficientBackward,
         out: *const *mut c_void,
     ) -> *const c_char;
 }
@@ -197,6 +230,263 @@ pub fn scaled_dot_product_flash_attention_cpu(
     Ok((out, logsumexp))
 }
 
+/// Auxiliary outputs shared by the fused Flash and cuDNN SDPA operators.
+/// An unused ATen output slot is returned as an undefined tensor.
+#[derive(Debug)]
+pub struct FusedSdpaOutput {
+    pub output: Tensor,
+    pub logsumexp: Tensor,
+    pub cu_seqlens_q: Tensor,
+    pub cu_seqlens_k: Tensor,
+    pub max_seqlen_q: i64,
+    pub max_seqlen_k: i64,
+    /// Flash RNG state or cuDNN Philox seed.
+    pub rng_state: Tensor,
+    /// cuDNN Philox offset. The Flash schema reserves this slot.
+    pub philox_offset: Tensor,
+    pub debug_mask: Tensor,
+}
+
+fn fused_sdpa_outputs(
+    run: impl FnOnce(*const *mut c_void, *mut i64) -> *const c_char,
+) -> Result<FusedSdpaOutput> {
+    let mut lengths = [0; 2];
+    let [
+        output,
+        logsumexp,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        rng_state,
+        philox_offset,
+        debug_mask,
+    ] = outputs(|out| run(out, lengths.as_mut_ptr()))?;
+    Ok(FusedSdpaOutput {
+        output,
+        logsumexp,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q: lengths[0],
+        max_seqlen_k: lengths[1],
+        rng_state,
+        philox_offset,
+        debug_mask,
+    })
+}
+
+fn cuda_inputs(query: &Tensor, key: &Tensor, value: &Tensor) -> Result<RawInputs> {
+    ensure!(
+        query.defined() && key.defined() && value.defined(),
+        "attention inputs must be defined"
+    );
+    let device = query.device();
+    ensure!(
+        matches!(device, Device::Cuda(_)) && key.device() == device && value.device() == device,
+        "CUDA attention requires Q/K/V on the same CUDA device"
+    );
+    Ok(RawInputs::new(query, key, value))
+}
+
+fn flash_sdpa_options(options: SdpaOptions<'_>) -> Result<RawSdpaOptions> {
+    ensure!(
+        options.mask.is_none(),
+        "CUDA Flash SDPA accepts causal masking only"
+    );
+    ensure!(
+        !options.enable_gqa,
+        "direct Flash SDPA infers grouped heads from Q/K/V"
+    );
+    Ok(options.raw())
+}
+
+/// Direct CUDA Flash SDPA for BHSD Q/K/V. Returns auxiliary backward outputs.
+pub fn scaled_dot_product_flash_attention_cuda(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    options: SdpaOptions<'_>,
+    return_debug_mask: bool,
+) -> Result<FusedSdpaOutput> {
+    let input = cuda_inputs(query, key, value)?;
+    let options = flash_sdpa_options(options)?;
+    fused_sdpa_outputs(|out, lengths| unsafe {
+        trainkit_sdpa_flash_cuda(
+            &input,
+            &options,
+            ptr::null(),
+            return_debug_mask,
+            out,
+            lengths,
+        )
+    })
+}
+
+/// Optional Q/K/V descale tensors for the quantized Flash overloads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlashDescales<'a> {
+    pub query: Option<&'a Tensor>,
+    pub key: Option<&'a Tensor>,
+    pub value: Option<&'a Tensor>,
+}
+
+impl FlashDescales<'_> {
+    fn raw(self) -> RawInputs {
+        RawInputs {
+            query: tensor_ptr(self.query),
+            key: tensor_ptr(self.key),
+            value: tensor_ptr(self.value),
+        }
+    }
+}
+
+/// Direct quantized Flash SDPA for BHSD Q/K/V. Requires a compatible
+/// quantized Flash implementation registered with LibTorch, such as FA3.
+///
+/// # Safety
+///
+/// Descale tensors must satisfy the registered kernel's shape, dtype,
+/// device and lifetime requirements.
+pub unsafe fn scaled_dot_product_flash_attention_quantized(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    descales: FlashDescales<'_>,
+    options: SdpaOptions<'_>,
+    return_debug_mask: bool,
+) -> Result<FusedSdpaOutput> {
+    let input = cuda_inputs(query, key, value)?;
+    let options = flash_sdpa_options(options)?;
+    fused_sdpa_outputs(|out, lengths| unsafe {
+        trainkit_sdpa_flash_cuda(
+            &input,
+            &options,
+            &descales.raw(),
+            return_debug_mask,
+            out,
+            lengths,
+        )
+    })
+}
+
+/// Direct cuDNN SDPA for BHSD Q/K/V. Pass the optional additive attention bias
+/// in `options.mask`. Set `compute_logsumexp` when backward will follow.
+pub fn scaled_dot_product_cudnn_attention(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    options: SdpaOptions<'_>,
+    compute_logsumexp: bool,
+    return_debug_mask: bool,
+) -> Result<FusedSdpaOutput> {
+    let input = cuda_inputs(query, key, value)?;
+    ensure!(
+        !options.enable_gqa,
+        "direct cuDNN SDPA infers grouped heads from Q/K/V"
+    );
+    if let Some(bias) = options.mask {
+        ensure!(
+            bias.defined() && bias.device() == query.device(),
+            "cuDNN bias must be on the Q/K/V device"
+        );
+        ensure!(
+            bias.f_is_floating_point()?,
+            "cuDNN requires an additive floating-point bias"
+        );
+    }
+    fused_sdpa_outputs(|out, lengths| unsafe {
+        trainkit_sdpa_cudnn(
+            &input,
+            &options.raw(),
+            compute_logsumexp,
+            return_debug_mask,
+            out,
+            lengths,
+        )
+    })
+}
+
+#[derive(Debug)]
+pub struct EfficientAttentionOutput {
+    pub output: Tensor,
+    pub logsumexp: Tensor,
+    pub philox_seed: Tensor,
+    pub philox_offset: Tensor,
+}
+
+/// Direct efficient SDPA with log-sum-exp enabled for explicit backward.
+/// `options.mask` is an additive attention bias.
+pub fn scaled_dot_product_efficient_attention(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    options: SdpaOptions<'_>,
+) -> Result<EfficientAttentionOutput> {
+    cuda_inputs(query, key, value)?;
+    ensure!(
+        !options.enable_gqa,
+        "efficient SDPA does not support enable_gqa"
+    );
+    let (output, logsumexp, philox_seed, philox_offset) =
+        Tensor::f_internal_scaled_dot_product_efficient_attention(
+            query,
+            key,
+            value,
+            options.mask,
+            true,
+            options.dropout_p,
+            options.causal,
+            options.scale,
+        )?;
+    Ok(EfficientAttentionOutput {
+        output,
+        logsumexp,
+        philox_seed,
+        philox_offset,
+    })
+}
+
+/// Runs direct efficient SDPA backward. The mask and returned array use
+/// Q, K, V, bias order. An unused native gradient can be undefined.
+///
+/// # Safety
+///
+/// `saved` must come from the matching forward call with the same unchanged
+/// Q/K/V, bias, dropout, causal flag and scale, and its tensors must stay valid
+/// through execution. Request a bias gradient only when forward used a bias.
+pub unsafe fn scaled_dot_product_efficient_attention_backward(
+    grad_output: &Tensor,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    options: SdpaOptions<'_>,
+    saved: &EfficientAttentionOutput,
+    grad_input_mask: [bool; 4],
+) -> Result<[Tensor; 4]> {
+    let input = cuda_inputs(query, key, value)?;
+    ensure!(
+        !options.enable_gqa,
+        "efficient SDPA does not support enable_gqa"
+    );
+    ensure!(
+        !grad_input_mask[3] || options.mask.is_some(),
+        "bias gradient requires an attention bias"
+    );
+    ensure!(
+        grad_output.defined()
+            && grad_output.device() == query.device()
+            && grad_output.size() == saved.output.size(),
+        "upstream gradient must match the efficient attention output"
+    );
+    let saved = RawEfficientBackward {
+        grad_output: tensor_ptr(Some(grad_output)),
+        output: tensor_ptr(Some(&saved.output)),
+        logsumexp: tensor_ptr(Some(&saved.logsumexp)),
+        philox_seed: tensor_ptr(Some(&saved.philox_seed)),
+        philox_offset: tensor_ptr(Some(&saved.philox_offset)),
+        grad_input_mask,
+    };
+    outputs(|out| unsafe { trainkit_sdpa_efficient_backward(&input, &options.raw(), &saved, out) })
+}
+
 /// Options for the low-level CUDA FlashAttention forward operator.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FlashAttentionOptions<'a> {
@@ -242,6 +532,38 @@ pub unsafe fn flash_attention_forward(
     value: &Tensor,
     options: FlashAttentionOptions<'_>,
 ) -> Result<FlashAttentionOutput> {
+    flash_attention_forward_impl(query, key, value, options, None)
+}
+
+/// Quantized overload of the low-level CUDA FlashAttention forward operator.
+/// Requires a compatible implementation registered with LibTorch, such as FA3.
+///
+/// # Safety
+///
+/// The metadata requirements of [flash_attention_forward] apply. Descale
+/// tensors must also satisfy the registered kernel's requirements.
+pub unsafe fn flash_attention_forward_quantized(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    options: FlashAttentionOptions<'_>,
+    descales: FlashDescales<'_>,
+) -> Result<FlashAttentionOutput> {
+    ensure!(
+        options.block_table.is_none() && options.num_splits.is_none(),
+        "quantized FlashAttention does not accept a block table or split count"
+    );
+    flash_attention_forward_impl(query, key, value, options, Some(descales))
+}
+
+// Low-level metadata must be validated by the calling API's user.
+fn flash_attention_forward_impl(
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    options: FlashAttentionOptions<'_>,
+    descales: Option<FlashDescales<'_>>,
+) -> Result<FlashAttentionOutput> {
     ensure!(
         options.cu_seqlens_q.is_some() == options.cu_seqlens_k.is_some(),
         "FlashAttention requires both cumulative sequence length tensors for packed inputs"
@@ -276,8 +598,11 @@ pub unsafe fn flash_attention_forward(
         causal: options.causal,
         return_debug_mask: options.return_debug_mask,
     };
+    let input = cuda_inputs(query, key, value)?;
+    let descales = descales.map(FlashDescales::raw);
+    let descales = descales.as_ref().map_or(ptr::null(), std::ptr::from_ref);
     let [output, logsumexp, rng_state, unused, debug_mask] = outputs(|out| unsafe {
-        trainkit_native_flash_attention_forward(&RawInputs::new(query, key, value), &raw, out)
+        trainkit_native_flash_attention_forward(&input, &raw, descales, out)
     })?;
     Ok(FlashAttentionOutput {
         output,
@@ -326,6 +651,65 @@ mod tests {
         assert!(flash.f_allclose(&math, 1e-5, 1e-6, false)?);
         result.f_sum(Kind::Float)?.f_backward()?;
         assert!(input.f_grad()?.defined());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_cuda_sdpa_matches_math_and_efficient_backward_matches_autograd() -> Result<()> {
+        if !Cuda::is_available() {
+            return Ok(());
+        }
+        let device = Device::Cuda(0);
+        let make_input = || -> Result<Tensor> {
+            Ok(Tensor::f_randn([1, 2, 32, 64], (Kind::Half, device))?.set_requires_grad(true))
+        };
+        let query = make_input()?;
+        let key = make_input()?;
+        let value = make_input()?;
+        let options = SdpaOptions {
+            causal: true,
+            scale: Some(0.2),
+            ..Default::default()
+        };
+        let (math, _) = scaled_dot_product_attention_math(&query, &key, &value, options)?;
+        let flash = scaled_dot_product_flash_attention_cuda(&query, &key, &value, options, false)?;
+        assert_eq!(flash.max_seqlen_q, 32);
+        assert_eq!(flash.max_seqlen_k, 32);
+        assert!(flash.logsumexp.defined());
+        assert!(flash.output.f_allclose(&math, 5e-3, 5e-3, false)?);
+
+        if Cuda::cudnn_is_available() {
+            let cudnn =
+                scaled_dot_product_cudnn_attention(&query, &key, &value, options, true, false)?;
+            assert!(cudnn.logsumexp.defined());
+            assert!(cudnn.output.f_allclose(&math, 5e-3, 5e-3, false)?);
+        }
+
+        let saved = scaled_dot_product_efficient_attention(&query, &key, &value, options)?;
+        assert!(saved.output.f_allclose(&math, 5e-3, 5e-3, false)?);
+        let upstream = saved.output.f_randn_like()?;
+        let expected = crate::torch::autograd::grad(
+            &[&math],
+            &[&query, &key, &value],
+            &[Some(&upstream)],
+            Default::default(),
+        )?;
+        // SAFETY: saved is from the matching efficient forward, with no bias.
+        let actual = unsafe {
+            scaled_dot_product_efficient_attention_backward(
+                &upstream,
+                &query,
+                &key,
+                &value,
+                options,
+                &saved,
+                [true, true, true, false],
+            )?
+        };
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(actual.f_allclose(&expected.unwrap(), 1e-2, 1e-2, false)?);
+        }
+        assert!(!actual[3].defined());
         Ok(())
     }
 
