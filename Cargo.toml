@@ -23,3 +23,8 @@ tracing-subscriber = { version = "0.3", features = ["chrono"] }
 
 [build-dependencies]
 cc = { version = "1.11.3", features = ["compile-commands"] }
+
+# Work around cuda-oxide's MIR constant handling in development and tests.
+# See docs/bug.md.
+[profile.dev.package.trainkit]
+opt-level = 2
