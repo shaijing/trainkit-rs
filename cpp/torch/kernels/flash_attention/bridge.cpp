@@ -1,10 +1,8 @@
 #include <ATen/ATen.h>
 #include <c10/core/DeviceGuard.h>
-#include <c10/core/StreamGuard.h>
-#include <c10/core/impl/VirtualGuardImpl.h>
-#include <dlfcn.h>
 #include <torch/csrc/autograd/custom_function.h>
 
+#include "../../cuda/stream.h"
 #include "../../error.h"
 
 namespace {
@@ -46,17 +44,6 @@ void check(const char* error) {
     TORCH_CHECK(error == nullptr, error == nullptr ? "" : error);
 }
 
-void* current_stream(at::Device device) {
-    TORCH_CHECK(device.is_cuda(), "FlashAttention requires CUDA tensors");
-    using GetStream = int (*)(int32_t, void**);
-    static auto get_stream = reinterpret_cast<GetStream>(
-        dlsym(RTLD_DEFAULT, "aoti_torch_get_current_cuda_stream"));
-    TORCH_CHECK(get_stream, "LibTorch CUDA current-stream API is unavailable");
-    void* stream = nullptr;
-    TORCH_CHECK(get_stream(device.index(), &stream) == 0, "could not get PyTorch CUDA stream");
-    return stream;
-}
-
 struct SavedPlan final : torch::CustomClassHolder {
     void* handle = nullptr;
     ~SavedPlan() override {
@@ -73,7 +60,7 @@ public:
         const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, Options options, bool save) {
         TORCH_CHECK(q.dim() == 3 || q.dim() == 4, "Q must be THD or BSHD");
         c10::DeviceGuard guard(q.device());
-        auto stream = current_stream(q.device());
+        auto stream = trainkit::torch::cuda::current_stream(q.device()).native_handle();
         auto out = at::empty(q.sizes(), q.options());
         auto lse_options = q.options().dtype(at::kFloat);
         auto lse = q.dim() == 4
@@ -103,7 +90,7 @@ public:
         const auto& o = saved[3];
         const auto& lse = saved[4];
         c10::DeviceGuard guard(q.device());
-        auto stream = current_stream(q.device());
+        auto stream = trainkit::torch::cuda::current_stream(q.device()).native_handle();
         auto d_o = gradients[0].contiguous();
         auto d_q = at::empty(q.sizes(), q.options());
         auto d_k = at::empty(k.sizes(), k.options());
@@ -129,13 +116,6 @@ extern "C" const char* trainkit_flash_autograd(
     });
 }
 
-extern "C" const char* trainkit_flash_current_stream(
-    int32_t device, void** stream) noexcept {
-    return trainkit::torch::run([&] {
-        *stream = current_stream(at::Device(at::kCUDA, device));
-    });
-}
-
 extern "C" const char* trainkit_flash_cuda_guard(
     int32_t device, void** guard) noexcept {
     return trainkit::torch::run([&] {
@@ -153,18 +133,4 @@ extern "C" const char* trainkit_flash_bump_versions(
         key->unsafeGetTensorImpl()->bump_version();
         value->unsafeGetTensorImpl()->bump_version();
     });
-}
-
-// Used by the CUDA integration example to exercise a non-default torch stream.
-extern "C" const char* trainkit_flash_test_stream_enter(
-    int32_t device, void** guard) noexcept {
-    return trainkit::torch::run([&] {
-        c10::impl::VirtualGuardImpl cuda(at::kCUDA);
-        auto stream = cuda.getStreamFromGlobalPool(at::Device(at::kCUDA, device));
-        *guard = new c10::StreamGuard(stream);
-    });
-}
-
-extern "C" void trainkit_flash_test_stream_exit(void* guard) noexcept {
-    delete static_cast<c10::StreamGuard*>(guard);
 }

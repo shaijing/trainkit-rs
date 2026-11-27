@@ -1,8 +1,5 @@
 mod flash_attention_test_support;
 
-use std::ffi::{CStr, c_char, c_void};
-use std::ptr;
-
 use anyhow::{Result, ensure};
 use cuda_core::{CudaContext, completion};
 use tch::{Device, Kind, Tensor, nn, nn::ModuleT, no_grad};
@@ -12,6 +9,7 @@ use trainkit::kernels::flash_attention::{
     schedule::ScheduleOptions,
 };
 use trainkit::torch::{
+    cuda::CudaStream,
     kernels::flash_attention::{
         CacheAppendTensors, FlashAttentionOptions, SequenceTensorMetadata, flash_attn,
         flash_attn_combine, flash_attn_qkv_packed, flash_attn_with_kvcache,
@@ -19,11 +17,6 @@ use trainkit::torch::{
     },
     models::vit::{VisionTransformer, VitConfig},
 };
-
-unsafe extern "C" {
-    fn trainkit_flash_test_stream_enter(device: i32, guard: *mut *mut c_void) -> *const c_char;
-    fn trainkit_flash_test_stream_exit(guard: *mut c_void);
-}
 
 fn main() -> Result<()> {
     let context = CudaContext::new(0)?;
@@ -45,7 +38,10 @@ fn check_tch() -> Result<()> {
     tch::manual_seed(2026);
     let device = Device::Cuda(0);
     // Exercise the current-stream bridge independently of legacy stream zero.
-    let _stream = PooledStream::enter(0)?;
+    CudaStream::pooled(0, false)?.with_current(|| check_on_stream(device))?
+}
+
+fn check_on_stream(device: Device) -> Result<()> {
     for kind in [Kind::Half, Kind::BFloat16] {
         check_separate(kind, device, false)?;
         check_packed(kind, device)?;
@@ -63,26 +59,6 @@ fn check_tch() -> Result<()> {
         "PyTorch non-default stream, Autograd, packed/varlen/cache, combine, scheduler reuse, and ViT passed"
     );
     Ok(())
-}
-
-struct PooledStream(*mut c_void);
-
-impl PooledStream {
-    fn enter(device: i32) -> Result<Self> {
-        let mut guard = ptr::null_mut();
-        // SAFETY: the C++ bridge returns an owned c10 pooled stream guard.
-        let error = unsafe { trainkit_flash_test_stream_enter(device, &mut guard) };
-        if !error.is_null() {
-            anyhow::bail!("{}", unsafe { CStr::from_ptr(error) }.to_string_lossy());
-        }
-        Ok(Self(guard))
-    }
-}
-
-impl Drop for PooledStream {
-    fn drop(&mut self) {
-        unsafe { trainkit_flash_test_stream_exit(self.0) };
-    }
 }
 
 fn check_separate(kind: Kind, device: Device, causal: bool) -> Result<()> {

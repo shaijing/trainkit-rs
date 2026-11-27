@@ -10,6 +10,9 @@ fn main() {
     println!("cargo:rerun-if-changed={autocast_source}");
     let amp_unscale_source = "cpp/torch/amp/unscale.cpp";
     println!("cargo:rerun-if-changed={amp_unscale_source}");
+    let cuda_bridge = "cpp/torch/cuda/bridge.cpp";
+    println!("cargo:rerun-if-changed={cuda_bridge}");
+    println!("cargo:rerun-if-changed=cpp/torch/cuda/stream.h");
     let flash_bridge = "cpp/torch/kernels/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
@@ -42,6 +45,7 @@ fn main() {
         .file(autocast_source)
         .file(amp_unscale_source)
         .file(foreach_api)
+        .file(cuda_bridge)
         .file(flash_bridge);
     for include in torch {
         build.flag("-isystem").flag(include);

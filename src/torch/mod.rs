@@ -1,4 +1,5 @@
 pub mod amp;
+pub mod cuda;
 pub mod foreach;
 pub mod kernels;
 pub mod models;

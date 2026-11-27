@@ -8,6 +8,7 @@ pub use auxiliary::{
 };
 pub use cache::{CacheAppendTensors, TensorRotary, flash_attn_with_kvcache};
 
+use crate::torch::cuda::CudaStream as TorchCudaStream;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -99,7 +100,6 @@ unsafe extern "C" {
         output: *mut c_void,
         lse: *mut c_void,
     ) -> *const c_char;
-    fn trainkit_flash_current_stream(device: i32, stream: *mut *mut c_void) -> *const c_char;
     fn trainkit_flash_cuda_guard(device: i32, guard: *mut *mut c_void) -> *const c_char;
     fn trainkit_flash_cuda_unguard(guard: *mut c_void);
     fn trainkit_flash_bump_versions(key: *const c_void, value: *const c_void) -> *const c_char;
@@ -213,8 +213,7 @@ fn with_current_cuda<R>(
     // SAFETY: The bridge initializes the out pointer or returns an error.
     checked_error(unsafe { trainkit_flash_cuda_guard(ordinal, &mut guard) })?;
     let _guard = DeviceGuard(guard);
-    let mut stream = ptr::null_mut();
-    checked_error(unsafe { trainkit_flash_current_stream(ordinal, &mut stream) })?;
+    let stream = TorchCudaStream::current(device)?.as_raw()?;
     with_modules(device, |modules| {
         // SAFETY: c10 guards the device owning its current stream.
         let stream = unsafe { CudaStream::borrow_raw(stream, &modules.context) };
