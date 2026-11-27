@@ -62,13 +62,7 @@ impl Default for BertConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BertProblemType {
-    Regression,
-    SingleLabelClassification,
-    MultiLabelClassification,
-}
+pub use crate::transformers::loss::ClassificationProblemType as BertProblemType;
 
 impl BertConfig {
     pub fn label_count(&self) -> Result<i64> {

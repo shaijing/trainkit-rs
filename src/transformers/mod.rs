@@ -1,4 +1,5 @@
 pub mod generation;
+mod loss;
 pub mod models;
 mod tokenization_utils;
 

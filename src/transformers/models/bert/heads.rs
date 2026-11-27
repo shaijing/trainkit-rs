@@ -8,7 +8,11 @@ use crate::transformers::models::auto::{
     SequenceClassificationModel, SequenceClassificationOutput,
 };
 
-use super::{BertConfig, BertModel, BertProblemType, Dropout, activate, layer_norm, linear};
+use crate::transformers::loss::{
+    question_answering_loss, sequence_classification_loss, token_classification_loss,
+};
+
+use super::{BertConfig, BertModel, Dropout, activate, layer_norm, linear};
 
 #[derive(Debug)]
 pub struct BertForMaskedLm {
@@ -147,65 +151,16 @@ impl BertForSequenceClassification {
         let logits = pooled.apply_t(&self.dropout, train).apply(&self.classifier);
         let loss = options
             .labels
-            .map(|labels| self.loss(&logits, labels))
+            .map(|labels| {
+                sequence_classification_loss(
+                    &logits,
+                    labels,
+                    self.num_labels,
+                    self.bert.config().problem_type,
+                )
+            })
             .transpose()?;
         Ok(SequenceClassificationOutput { logits, loss })
-    }
-
-    fn loss(&self, logits: &Tensor, labels: &Tensor) -> Result<Tensor> {
-        ensure!(
-            labels.device() == logits.device(),
-            "classification labels must be on the model device"
-        );
-        let kind = labels.f_kind()?;
-        let problem = match self.bert.config().problem_type {
-            Some(problem) => problem,
-            None if self.num_labels == 1 => BertProblemType::Regression,
-            None if matches!(kind, Kind::Int | Kind::Int64) => {
-                BertProblemType::SingleLabelClassification
-            }
-            None => BertProblemType::MultiLabelClassification,
-        };
-        Ok(match problem {
-            BertProblemType::Regression => {
-                let (logits, labels) = if self.num_labels == 1 {
-                    (logits.f_reshape([-1])?, labels.f_reshape([-1])?)
-                } else {
-                    (logits.shallow_clone(), labels.shallow_clone())
-                };
-                ensure!(
-                    logits.size() == labels.size(),
-                    "regression labels must match logits"
-                );
-                logits.f_mse_loss(&labels.f_to_kind(logits.f_kind()?)?, Reduction::Mean)?
-            }
-            BertProblemType::SingleLabelClassification => {
-                ensure!(
-                    matches!(kind, Kind::Int | Kind::Int64)
-                        && labels.numel() == logits.size()[0] as usize,
-                    "classification requires one integer class ID per example"
-                );
-                logits.f_cross_entropy_loss(
-                    &labels.f_reshape([-1])?.f_to_kind(Kind::Int64)?,
-                    None::<&Tensor>,
-                    Reduction::Mean,
-                    -100,
-                    0.0,
-                )?
-            }
-            BertProblemType::MultiLabelClassification => {
-                ensure!(
-                    labels.f_is_floating_point()? && labels.size() == logits.size(),
-                    "multi-label targets must be floating point and match logits"
-                );
-                logits.f_binary_cross_entropy_with_logits(
-                    labels,
-                    None::<&Tensor>,
-                    None::<&Tensor>,
-                    Reduction::Mean,
-                )?
-            }
-        })
     }
 }
 
@@ -263,23 +218,7 @@ impl super::super::auto::TokenClassificationModel for BertForTokenClassification
         let logits = hidden.apply_t(&self.dropout, train).apply(&self.classifier);
         let loss = options
             .labels
-            .map(|labels| -> Result<_> {
-                ensure!(
-                    labels.size() == ids.size()
-                        && labels.device() == logits.device()
-                        && labels.f_kind()? == Kind::Int64,
-                    "token classification labels must be int64 and match input shape and device"
-                );
-                Ok(logits
-                    .f_reshape([-1, logits.size()[2]])?
-                    .f_cross_entropy_loss(
-                        &labels.f_reshape([-1])?,
-                        None::<&Tensor>,
-                        Reduction::Mean,
-                        -100,
-                        0.0,
-                    )?)
-            })
+            .map(|labels| token_classification_loss(&logits, labels))
             .transpose()?;
         Ok(super::super::auto::TokenClassificationOutput { logits, loss })
     }
@@ -315,34 +254,12 @@ impl super::super::auto::QuestionAnsweringModel for BertForQuestionAnswering {
         let logits = hidden.apply(&self.qa_outputs);
         let start_logits = logits.f_select(-1, 0)?;
         let end_logits = logits.f_select(-1, 1)?;
-        let loss = match (options.start_positions, options.end_positions) {
-            (None, None) => None,
-            (Some(start), Some(end)) => {
-                let (batch, seq) = ids.size2()?;
-                let loss = |scores: &Tensor, targets: &Tensor| -> Result<Tensor> {
-                    ensure!(
-                        targets.device() == ids.device()
-                            && targets.f_kind()? == Kind::Int64
-                            && matches!(targets.size().as_slice(), [b] | [b, 1] if *b == batch),
-                        "QA positions must be int64 [batch] or [batch,1] on the model device"
-                    );
-                    let targets = targets.f_reshape([batch])?.f_clamp(0, seq)?;
-                    Ok(scores.f_cross_entropy_loss(
-                        &targets,
-                        None::<&Tensor>,
-                        Reduction::Mean,
-                        seq,
-                        0.0,
-                    )?)
-                };
-                Some(
-                    loss(&start_logits, start)?
-                        .f_add(&loss(&end_logits, end)?)?
-                        .f_div_scalar(2.0)?,
-                )
-            }
-            _ => anyhow::bail!("question answering requires both start and end positions"),
-        };
+        let loss = question_answering_loss(
+            &start_logits,
+            &end_logits,
+            options.start_positions,
+            options.end_positions,
+        )?;
         Ok(super::super::auto::QuestionAnsweringOutput {
             start_logits,
             end_logits,

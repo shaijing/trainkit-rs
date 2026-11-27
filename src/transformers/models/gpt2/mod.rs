@@ -11,7 +11,7 @@ use std::path::Path;
 
 use crate::torch::kernels::flash_attention::{FlashAttentionOptions, flash_attn};
 use anyhow::{Result, ensure};
-use tch::{Device, Kind, Reduction, Tensor, nn, no_grad_guard};
+use tch::{Device, Kind, Tensor, nn, no_grad_guard};
 
 use crate::transformers::generation::{CachedCausalLmOutput, KvCache, LayerKv};
 
@@ -438,36 +438,13 @@ impl Gpt2LmHeadModel {
         options: Gpt2ForwardOptions<'_>,
         train: bool,
     ) -> Result<Gpt2Output> {
-        let seq = input_ids.size2()?.1;
-        if let Some(labels) = options.labels {
-            ensure!(
-                labels.size() == input_ids.size()
-                    && labels.device() == self.transformer.wte.ws.device(),
-                "labels must match the input shape and model device"
-            );
-            ensure!(labels.kind() == Kind::Int64, "labels must be int64");
-        }
         let x = self
             .transformer
             .forward_hidden(input_ids, options.into(), train)?;
         let logits = self.project_logits(&x)?;
         let loss = options
             .labels
-            .map(|labels| -> Result<Tensor> {
-                // The final logit has no next token within this input.
-                let shifted = logits
-                    .narrow(1, 0, seq - 1)
-                    .reshape([-1, self.config().vocab_size]);
-                let labels = labels.narrow(1, 1, seq - 1).reshape([-1]);
-                let sum = shifted.to_kind(Kind::Float).f_cross_entropy_loss(
-                    &labels,
-                    None::<&Tensor>,
-                    Reduction::Sum,
-                    -100,
-                    0.0,
-                )?;
-                Ok(sum / labels.ne(-100).sum(Kind::Float).clamp_min(1.0))
-            })
+            .map(|labels| crate::transformers::loss::causal_lm_loss(&logits, labels))
             .transpose()?;
         Ok(Gpt2Output { logits, loss })
     }
