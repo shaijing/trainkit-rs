@@ -12,7 +12,7 @@ use trainkit::kernels::flash_attention::{
     schedule::ScheduleOptions,
 };
 use trainkit::torch::{
-    flash_attention::{
+    kernels::flash_attention::{
         CacheAppendTensors, FlashAttentionOptions, SequenceTensorMetadata, flash_attn,
         flash_attn_combine, flash_attn_qkv_packed, flash_attn_with_kvcache,
         flash_attn_with_tensor_metadata, get_scheduler_metadata,

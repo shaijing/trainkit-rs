@@ -8,7 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/torch/foreach/error.h");
     let autocast_source = "cpp/torch/amp/autocast.cpp";
     println!("cargo:rerun-if-changed={autocast_source}");
-    let flash_bridge = "cpp/torch/flash_attention/bridge.cpp";
+    let flash_bridge = "cpp/torch/kernels/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
     let python = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(".venv/bin/python");

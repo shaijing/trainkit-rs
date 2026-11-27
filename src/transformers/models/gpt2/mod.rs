@@ -6,7 +6,7 @@ mod tests;
 
 use std::{collections::HashMap, path::Path};
 
-use crate::torch::flash_attention::{FlashAttentionOptions, flash_attn};
+use crate::torch::kernels::flash_attention::{FlashAttentionOptions, flash_attn};
 use anyhow::{Context, Result, ensure};
 use tch::{Device, Kind, Reduction, Tensor, nn};
 

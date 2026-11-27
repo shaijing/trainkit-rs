@@ -5,7 +5,7 @@
 #include <dlfcn.h>
 #include <torch/csrc/autograd/custom_function.h>
 
-#include "../foreach/error.h"
+#include "../../foreach/error.h"
 
 namespace {
 struct IntSlice {

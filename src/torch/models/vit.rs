@@ -1,6 +1,6 @@
 use tch::{Kind, Tensor, nn, nn::ModuleT, no_grad};
 
-use crate::torch::flash_attention::{flash_attn, flash_attn_qkv_packed};
+use crate::torch::kernels::flash_attention::{flash_attn, flash_attn_qkv_packed};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VitConfig {
