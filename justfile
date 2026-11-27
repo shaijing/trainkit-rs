@@ -1,12 +1,21 @@
 set positional-arguments
 set dotenv-load := true
 
-tch_env := '''
+python_env := '''
 export VIRTUAL_ENV="$PWD/.venv"
 export PATH="$VIRTUAL_ENV/bin:$PATH"
-libtorch="${LIBTORCH:?set LIBTORCH in .env}/lib"
-nvidia="${TCH_NVIDIA_LIB_ROOT:?set TCH_NVIDIA_LIB_ROOT in .env}"
-export LD_LIBRARY_PATH="$libtorch:$nvidia/cu13/lib:$nvidia/cudnn/lib:$nvidia/cusparselt/lib:$nvidia/nccl/lib:$nvidia/nvshmem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+'''
+
+tch_env := python_env + '''
+torch_dir="$("$VIRTUAL_ENV/bin/python" -I -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent)')"
+libtorch="$torch_dir/lib"
+library_path="$libtorch"
+for lib in "$torch_dir"/../nvidia/*/lib; do
+    if [[ -d "$lib" ]]; then
+        library_path="$library_path:$lib"
+    fi
+done
+export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Load the CUDA operator registrations even if the linker drops the dependency.
 torch_preload="$libtorch/libtorch_cuda.so${LD_PRELOAD:+:$LD_PRELOAD}"
 '''
@@ -39,7 +48,7 @@ run-oxide example *args:
 compile-commands:
     #!/usr/bin/env bash
     set -euo pipefail
-    export PATH="$PWD/.venv/bin:$PATH"
+    {{python_env}}
     mkdir -p target
     database="$(mktemp "$PWD/target/.compile_commands.XXXXXX")"
     trap 'rm -f "$database"' EXIT

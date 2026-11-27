@@ -2,5 +2,7 @@
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
 [env]
+LIBTORCH_USE_PYTORCH = { value = "1", force = true }
+
 # These CUDA Oxide crates use unstable Rust features.
 RUSTC_BOOTSTRAP = "cuda_device,cuda_host,cuda_macros"

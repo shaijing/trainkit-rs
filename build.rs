@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf, sync::Arc};
+use std::{env, fs, path::PathBuf, process::Command, sync::Arc};
 
 use cc::compile_commands::{CompileCommandCollector, json_compilation_database};
 
@@ -10,26 +10,39 @@ fn main() {
     println!("cargo:rerun-if-changed={autocast_source}");
     let flash_bridge = "cpp/torch/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
-    println!("cargo:rerun-if-env-changed=LIBTORCH");
-    println!("cargo:rerun-if-env-changed=LIBTORCH_CXX11_ABI");
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
-    let include = PathBuf::from(env::var_os("LIBTORCH").expect("set LIBTORCH")).join("include");
+    let python = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(".venv/bin/python");
+    println!("cargo:rerun-if-changed={}", python.display());
+    let torch = Command::new(&python)
+        .args([
+            "-I",
+            "-c",
+            "import torch; from torch.utils.cpp_extension import include_paths; print(int(torch.compiled_with_cxx11_abi())); print(torch.__file__); print(*include_paths(), sep='\\n')",
+        ])
+        .output()
+        .expect("run .venv/bin/python (create the environment with uv sync --locked)");
+    assert!(
+        torch.status.success(),
+        "query PyTorch in .venv (install dependencies with uv sync --locked): {}",
+        String::from_utf8_lossy(&torch.stderr)
+    );
+    let torch = String::from_utf8(torch.stdout).expect("decode PyTorch configuration");
+    let mut torch = torch.lines();
+    let abi = torch.next().expect("read PyTorch C++ ABI");
+    let torch_init = torch.next().expect("read PyTorch module path");
+    println!("cargo:rerun-if-changed={torch_init}");
+
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .std("c++20")
-        .flag("-isystem")
-        .flag(&include)
-        .include(include.join("torch/csrc/api/include"))
-        .define(
-            "_GLIBCXX_USE_CXX11_ABI",
-            env::var("LIBTORCH_CXX11_ABI")
-                .unwrap_or_else(|_| "1".into())
-                .as_str(),
-        )
+        .define("_GLIBCXX_USE_CXX11_ABI", abi)
         .file(autocast_source)
         .file(foreach_api)
         .file(flash_bridge);
+    for include in torch {
+        build.flag("-isystem").flag(include);
+    }
 
     if let Some(path) = env::var_os("TRAINKIT_COMPILE_COMMANDS") {
         let (collector, commands) = CompileCommandCollector::new();
