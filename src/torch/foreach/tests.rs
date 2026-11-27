@@ -69,3 +69,59 @@ fn foreach_operation_families_dispatch_to_aten() -> Result<()> {
     assert!(lerp_scalars(&lhs, &rhs, &[]).is_err());
     Ok(())
 }
+
+#[test]
+fn foreach_out_writes_into_caller_storage() -> Result<()> {
+    check_out(Device::Cpu)?;
+    if tch::Cuda::is_available() {
+        check_out(Device::Cuda(0))?;
+    }
+    Ok(())
+}
+
+fn check_out(device: Device) -> Result<()> {
+    let lhs = [Tensor::from_slice(&[3.0_f32, 4.0]).to_device(device)];
+    let mut output = [Tensor::zeros_like(&lhs[0])];
+    let alias = output[0].shallow_clone();
+
+    add_scalar_out(&lhs, 2.0, &mut output)?;
+    assert!(alias.f_equal(&Tensor::from_slice(&[5.0_f32, 6.0]).to_device(device))?);
+    assert!(lhs[0].f_equal(&Tensor::from_slice(&[3.0_f32, 4.0]).to_device(device))?);
+    assert!(sqrt_out(&lhs, &mut []).is_err());
+    zero_out(&lhs, &mut output)?;
+    assert!(alias.f_equal(&Tensor::zeros_like(&lhs[0]))?);
+
+    let mut norms = [Tensor::zeros([], (Kind::Double, device))];
+    norm_out(&lhs, 2.0, Some(Kind::Double), &mut norms)?;
+    assert_eq!(norms[0].f_double_value(&[])?, 5.0);
+    Ok(())
+}
+
+#[test]
+fn foreach_typed_scalars_preserve_scalar_kinds() -> Result<()> {
+    let lhs = [Tensor::from_slice(&[1_i64])];
+    let precise = (1_i64 << 53) + 1;
+    let result = add_scalar_typed(&lhs, Scalar::Int(precise))?;
+    assert_eq!(result[0].kind(), Kind::Int64);
+    assert_eq!(result[0].f_int64_value(&[0])?, precise + 1);
+    assert_eq!(add_scalar(&lhs, 2.0)?[0].kind(), Kind::Float);
+
+    let mixed_lhs = [lhs[0].shallow_clone(), lhs[0].shallow_clone()];
+    let mixed = add_scalars_typed(&mixed_lhs, &[Scalar::Int(2), Scalar::Float(2.5)])?;
+    assert_eq!(mixed[0].kind(), Kind::Int64);
+    assert_eq!(mixed[0].f_int64_value(&[0])?, 3);
+    assert_eq!(mixed[1].f_double_value(&[0])?, 3.5);
+
+    let complex = add_scalar_typed(
+        &lhs,
+        Scalar::Complex {
+            real: 2.0,
+            imag: 3.0,
+        },
+    )?;
+    assert_eq!(complex[0].f_imag()?.f_double_value(&[0])?, 3.0);
+    let mut output = [Tensor::zeros_like(&lhs[0])];
+    add_scalar_typed_out(&lhs, Scalar::Int(precise), &mut output)?;
+    assert_eq!(output[0].f_int64_value(&[0])?, precise + 1);
+    Ok(())
+}

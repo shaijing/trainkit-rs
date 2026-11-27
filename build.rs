@@ -5,9 +5,11 @@ use cc::compile_commands::{CompileCommandCollector, json_compilation_database};
 fn main() {
     let foreach_api = "cpp/torch/foreach/bridge.cpp";
     println!("cargo:rerun-if-changed={foreach_api}");
-    println!("cargo:rerun-if-changed=cpp/torch/foreach/error.h");
+    println!("cargo:rerun-if-changed=cpp/torch/error.h");
     let autocast_source = "cpp/torch/amp/autocast.cpp";
     println!("cargo:rerun-if-changed={autocast_source}");
+    let amp_unscale_source = "cpp/torch/amp/unscale.cpp";
+    println!("cargo:rerun-if-changed={amp_unscale_source}");
     let flash_bridge = "cpp/torch/kernels/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
@@ -38,6 +40,7 @@ fn main() {
         .std("c++20")
         .define("_GLIBCXX_USE_CXX11_ABI", abi)
         .file(autocast_source)
+        .file(amp_unscale_source)
         .file(foreach_api)
         .file(flash_bridge);
     for include in torch {

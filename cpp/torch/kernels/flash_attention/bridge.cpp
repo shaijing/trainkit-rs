@@ -5,7 +5,7 @@
 #include <dlfcn.h>
 #include <torch/csrc/autograd/custom_function.h>
 
-#include "../../foreach/error.h"
+#include "../../error.h"
 
 namespace {
 struct IntSlice {
@@ -120,7 +120,7 @@ public:
 extern "C" const char* trainkit_flash_autograd(
     const at::Tensor* q, const at::Tensor* k, const at::Tensor* v, const Options* options,
     at::Tensor* out, at::Tensor* lse) noexcept {
-    return trainkit::foreach::run([&] {
+    return trainkit::torch::run([&] {
         const bool save = at::GradMode::is_enabled()
             && (q->requires_grad() || k->requires_grad() || v->requires_grad());
         auto output = FlashAttention::apply(*q, *k, *v, *options, save);
@@ -131,14 +131,14 @@ extern "C" const char* trainkit_flash_autograd(
 
 extern "C" const char* trainkit_flash_current_stream(
     int32_t device, void** stream) noexcept {
-    return trainkit::foreach::run([&] {
+    return trainkit::torch::run([&] {
         *stream = current_stream(at::Device(at::kCUDA, device));
     });
 }
 
 extern "C" const char* trainkit_flash_cuda_guard(
     int32_t device, void** guard) noexcept {
-    return trainkit::foreach::run([&] {
+    return trainkit::torch::run([&] {
         *guard = new c10::DeviceGuard(at::Device(at::kCUDA, device));
     });
 }
@@ -149,7 +149,7 @@ extern "C" void trainkit_flash_cuda_unguard(void* guard) noexcept {
 
 extern "C" const char* trainkit_flash_bump_versions(
     const at::Tensor* key, const at::Tensor* value) noexcept {
-    return trainkit::foreach::run([&] {
+    return trainkit::torch::run([&] {
         key->unsafeGetTensorImpl()->bump_version();
         value->unsafeGetTensorImpl()->bump_version();
     });
@@ -158,7 +158,7 @@ extern "C" const char* trainkit_flash_bump_versions(
 // Used by the CUDA integration example to exercise a non-default torch stream.
 extern "C" const char* trainkit_flash_test_stream_enter(
     int32_t device, void** guard) noexcept {
-    return trainkit::foreach::run([&] {
+    return trainkit::torch::run([&] {
         c10::impl::VirtualGuardImpl cuda(at::kCUDA);
         auto stream = cuda.getStreamFromGlobalPool(at::Device(at::kCUDA, device));
         *guard = new c10::StreamGuard(stream);

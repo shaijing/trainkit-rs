@@ -48,13 +48,14 @@
 #include <ATen/ops/_foreach_trunc.h>
 #include <ATen/ops/_foreach_zero.h>
 #include <ATen/core/Tensor.h>
+#include <bit>
 #include <cstdint>
 #include <vector>
-#include "error.h"
+#include "../error.h"
 
 namespace {
 using at::Tensor;
-using trainkit::foreach::run;
+using trainkit::torch::run;
 
 // Keep this in sync with Op in bridge.rs.
 enum class Op : std::uint8_t {
@@ -110,16 +111,35 @@ enum class Op : std::uint8_t {
     Copy = 49,
 };
 
+// Keep the layout and tags in sync with ScalarValue in bridge.rs.
+struct ScalarValue {
+    std::uint64_t bits;
+    double imag;
+    std::uint8_t kind;
+
+    at::Scalar decode() const {
+        switch (kind) {
+            case 0: return std::bit_cast<std::int64_t>(bits);
+            case 1: return bits;
+            case 2: return std::bit_cast<double>(bits);
+            case 3: return bits != 0;
+            case 4: return c10::complex<double>{std::bit_cast<double>(bits), imag};
+        }
+        TORCH_CHECK(false, "invalid foreach scalar tag");
+    }
+};
+
 struct Request {
     const Tensor* const* lhs;
     const Tensor* const* rhs;
     const Tensor* const* third;
     const Tensor* tensor;
-    const double* scalars;
+    const ScalarValue* scalars;
     Tensor* const* output;
     std::size_t count;
-    double scalar;
+    ScalarValue scalar;
     std::int32_t option;
+    bool write_output;
 };
 
 std::vector<Tensor> tensors(const Tensor* const* input, std::size_t count) {
@@ -138,13 +158,22 @@ std::optional<T> optional_enum(std::int32_t value) {
     return value < 0 ? std::nullopt : std::optional{static_cast<T>(value)};
 }
 
-#define FOREACH_CALL(name, ...)                                                      \
-    do {                                                                             \
-        if (request.output) {                                                        \
+#define FOREACH_FUNCTIONAL(name, ...)                                               \
+    do {                                                                            \
+        if (request.write_output) {                                                 \
+            at::_foreach_##name##_out(output, __VA_ARGS__);                          \
+        } else {                                                                    \
             result = at::_foreach_##name(__VA_ARGS__);                               \
-        } else {                                                                     \
+        }                                                                           \
+    } while (false)
+
+#define FOREACH_CALL(name, ...)                                                     \
+    do {                                                                            \
+        if (request.output) {                                                       \
+            FOREACH_FUNCTIONAL(name, __VA_ARGS__);                                  \
+        } else {                                                                    \
             at::_foreach_##name##_(__VA_ARGS__);                                     \
-        }                                                                            \
+        }                                                                           \
     } while (false)
 
 #define UNARY(op, name)                                                              \
@@ -154,7 +183,7 @@ std::optional<T> optional_enum(std::int32_t value) {
     case Op::op:                                                                     \
         if (request.rhs) { FOREACH_CALL(name, lhs, rhs); }                           \
         else if (request.scalars) { FOREACH_CALL(name, lhs, scalars); }              \
-        else { FOREACH_CALL(name, lhs, request.scalar); }                            \
+        else { FOREACH_CALL(name, lhs, scalar); }                            \
         break
 
 #define BINARY_TENSOR(op, name)                                                      \
@@ -162,14 +191,14 @@ std::optional<T> optional_enum(std::int32_t value) {
         if (request.tensor) { FOREACH_CALL(name, lhs, *request.tensor); }            \
         else if (request.rhs) { FOREACH_CALL(name, lhs, rhs); }                      \
         else if (request.scalars) { FOREACH_CALL(name, lhs, scalars); }              \
-        else { FOREACH_CALL(name, lhs, request.scalar); }                            \
+        else { FOREACH_CALL(name, lhs, scalar); }                            \
         break
 
 #define ADD_PRODUCT(op, name)                                                        \
     case Op::op:                                                                     \
         if (request.tensor) { FOREACH_CALL(name, lhs, rhs, third, *request.tensor); }\
         else if (request.scalars) { FOREACH_CALL(name, lhs, rhs, third, scalars); }  \
-        else { FOREACH_CALL(name, lhs, rhs, third, request.scalar); }                \
+        else { FOREACH_CALL(name, lhs, rhs, third, scalar); }                \
         break
 }
 
@@ -180,8 +209,13 @@ extern "C" const char* can_tensor_foreach(Op op, const Request& request) noexcep
         auto third = tensors(request.third, request.count);
         std::vector<at::Scalar> scalars;
         if (request.scalars) {
-            scalars.assign(request.scalars, request.scalars + request.count);
+            scalars.reserve(request.count);
+            for (std::size_t i = 0; i < request.count; ++i) {
+                scalars.push_back(request.scalars[i].decode());
+            }
         }
+        const auto scalar = request.scalar.decode();
+        auto output = tensors(request.write_output ? request.output : nullptr, request.count);
         std::vector<Tensor> result;
         switch (op) {
             UNARY(Neg, neg);
@@ -217,15 +251,15 @@ extern "C" const char* can_tensor_foreach(Op op, const Request& request) noexcep
             UNARY(Zero, zero);
 
             case Op::Add:
-                if (request.tensor) { FOREACH_CALL(add, lhs, *request.tensor, request.scalar); }
-                else if (request.rhs) { FOREACH_CALL(add, lhs, rhs, request.scalar); }
+                if (request.tensor) { FOREACH_CALL(add, lhs, *request.tensor, scalar); }
+                else if (request.rhs) { FOREACH_CALL(add, lhs, rhs, scalar); }
                 else if (request.scalars) { FOREACH_CALL(add, lhs, scalars); }
-                else { FOREACH_CALL(add, lhs, request.scalar); }
+                else { FOREACH_CALL(add, lhs, scalar); }
                 break;
             case Op::Sub:
-                if (request.rhs) { FOREACH_CALL(sub, lhs, rhs, request.scalar); }
+                if (request.rhs) { FOREACH_CALL(sub, lhs, rhs, scalar); }
                 else if (request.scalars) { FOREACH_CALL(sub, lhs, scalars); }
-                else { FOREACH_CALL(sub, lhs, request.scalar); }
+                else { FOREACH_CALL(sub, lhs, scalar); }
                 break;
             BINARY_TENSOR(Mul, mul);
             BINARY_TENSOR(Div, div);
@@ -237,23 +271,23 @@ extern "C" const char* can_tensor_foreach(Op op, const Request& request) noexcep
             case Op::Lerp:
                 if (request.third) { FOREACH_CALL(lerp, lhs, rhs, third); }
                 else if (request.scalars) { FOREACH_CALL(lerp, lhs, rhs, scalars); }
-                else { FOREACH_CALL(lerp, lhs, rhs, request.scalar); }
+                else { FOREACH_CALL(lerp, lhs, rhs, scalar); }
                 break;
             ADD_PRODUCT(Addcmul, addcmul);
             ADD_PRODUCT(Addcdiv, addcdiv);
-            case Op::PowBase: result = at::_foreach_pow(request.scalar, lhs); break;
+            case Op::PowBase: result = at::_foreach_pow(scalar, lhs); break;
             case Op::Norm:
-                result = at::_foreach_norm(lhs, request.scalar, optional_enum<at::ScalarType>(request.option));
+                FOREACH_FUNCTIONAL(norm, lhs, scalar, optional_enum<at::ScalarType>(request.option));
                 break;
-            case Op::Max: result = at::_foreach_max(lhs); break;
+            case Op::Max: FOREACH_FUNCTIONAL(max, lhs); break;
             case Op::Powsum:
-                result = at::_foreach_powsum(lhs, request.scalar, optional_enum<at::ScalarType>(request.option));
+                FOREACH_FUNCTIONAL(powsum, lhs, scalar, optional_enum<at::ScalarType>(request.option));
                 break;
             case Op::Mm: result = at::_foreach_mm(lhs, rhs); break;
             case Op::Clone:
-                result = at::_foreach_clone(lhs, optional_enum<at::MemoryFormat>(request.option));
+                FOREACH_FUNCTIONAL(clone, lhs, optional_enum<at::MemoryFormat>(request.option));
                 break;
-            case Op::Copy: FOREACH_CALL(copy, lhs, rhs, request.scalar != 0); break;
+            case Op::Copy: FOREACH_CALL(copy, lhs, rhs, scalar.toBool()); break;
         }
         for (std::size_t i = 0; i < result.size(); ++i) {
             *request.output[i] = std::move(result[i]);
