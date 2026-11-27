@@ -329,3 +329,251 @@ fn reusable_single_input_modules_compose_and_track_instance_stats() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn upsampling_unpooling_and_containers_match_pytorch_examples() -> Result<()> {
+    let x = Tensor::f_from_slice(&[1.0f64, 2.0, 3.0, 4.0])?.f_reshape([1, 1, 2, 2])?;
+    let bilinear = UpsamplingBilinear2d(UpsampleSize::Size(vec![3, 3]));
+    compare(
+        &bilinear.forward(&x),
+        &[1.0, 1.5, 2.0, 2.0, 2.5, 3.0, 3.0, 3.5, 4.0],
+    )?;
+    let line = x.f_reshape([1, 1, 4])?;
+    let fractional = Upsample::new(UpsampleSize::ScaleFactor(vec![1.7]), UpsampleMode::Nearest);
+    compare(
+        &fractional.f_forward(&line)?,
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0],
+    )?;
+
+    let (pooled, indices) = MaxPool1d::new([2]).f_forward_with_indices(&line)?;
+    compare(
+        &MaxUnpool1d::new([2]).f_forward(&pooled, &indices, None)?,
+        &[0.0, 2.0, 0.0, 4.0],
+    )?;
+    let (pooled, indices) = MaxPool2d::new([2, 2]).f_forward_with_indices(&x)?;
+    compare(
+        &MaxUnpool2d::new([2, 2]).f_forward(&pooled, &indices, Some(&[1, 1, 2, 2]))?,
+        &[0.0, 0.0, 0.0, 4.0],
+    )?;
+    let cube = x.f_unsqueeze(2)?;
+    let (pooled, indices) = MaxPool3d::new([1, 2, 2]).f_forward_with_indices(&cube)?;
+    compare(
+        &MaxUnpool3d::new([1, 2, 2]).f_forward(&pooled, &indices, None)?,
+        &[0.0, 0.0, 0.0, 4.0],
+    )?;
+    assert!(
+        MaxUnpool2d::new([2, 2])
+            .f_forward(&x, &indices, None)
+            .is_err()
+    );
+
+    let mut list = ModuleList::new();
+    list.push(Relu);
+    list.push(Flatten::default());
+    let mut dict = ModuleDict::new();
+    dict.insert("dropout", Dropout { p: 1.0 })?;
+    dict.insert("scale", UpsamplingNearest2d(UpsampleSize::Size(vec![4, 4])))?;
+    let eval = dict["dropout"].forward_t(&x, false);
+    assert!(eval.f_equal(&x)?);
+    assert_eq!(dict["scale"].forward_t(&x, false).size(), [1, 1, 4, 4]);
+    assert_eq!(
+        list[1].forward_t(&list[0].forward_t(&x, true), true).size(),
+        [1, 4]
+    );
+    assert_eq!(
+        dict.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        ["dropout", "scale"]
+    );
+    Ok(())
+}
+
+#[test]
+fn configured_activations_distances_and_losses_use_native_parameters() -> Result<()> {
+    let x = Tensor::f_from_slice(&[-2.0f64, 0.0, 2.0])?.set_requires_grad(true);
+    let out = LeakyRelu {
+        negative_slope: 0.2,
+    }
+    .f_forward(&x)?;
+    compare(&out, &[-0.4, 0.0, 2.0])?;
+    compare(
+        &Hardtanh {
+            min_val: -0.5,
+            max_val: 1.0,
+        }
+        .f_forward(&x)?,
+        &[-0.5, 0.0, 1.0],
+    )?;
+    compare(
+        &Elu { alpha: 2.0 }.f_forward(&x)?,
+        &[2.0 * (-2.0f64).exp_m1(), 0.0, 2.0],
+    )?;
+    compare(
+        &Celu { alpha: 2.0 }.f_forward(&x)?,
+        &[2.0 * (-1.0f64).exp_m1(), 0.0, 2.0],
+    )?;
+    let soft = Softplus {
+        beta: 2.0,
+        threshold: 3.0,
+    }
+    .f_forward(&x)?;
+    compare(
+        &soft,
+        &[(-4.0f64).exp().ln_1p() / 2.0, 2.0f64.ln() / 2.0, 2.0],
+    )?;
+    out.f_sum(None)?.f_backward()?;
+    compare(&x.f_grad()?, &[0.2, 0.2, 1.0])?;
+
+    let a = Tensor::f_from_slice(&[1.0f64, 0.0])?.f_reshape([1, 2])?;
+    let b = Tensor::f_from_slice(&[0.0f64, 1.0])?.f_reshape([1, 2])?;
+    compare(&CosineSimilarity::default().f_forward(&a, &b)?, &[0.0])?;
+    compare(
+        &PairwiseDistance {
+            eps: 0.0,
+            ..Default::default()
+        }
+        .f_forward(&a, &b)?,
+        &[2.0f64.sqrt()],
+    )?;
+    compare(
+        &TripletMarginLoss {
+            eps: 0.0,
+            ..Default::default()
+        }
+        .f_forward(&a, &b, &a)?,
+        &[1.0 + 2.0f64.sqrt()],
+    )?;
+    let label = Tensor::f_ones([1], (Kind::Double, Device::Cpu))?;
+    compare(
+        &CosineEmbeddingLoss::default().f_forward(&a, &b, &label)?,
+        &[1.0],
+    )?;
+
+    let probs = Tensor::f_full([2, 2], 0.5, (Kind::Double, Device::Cpu))?;
+    let target = Tensor::f_from_slice(&[1.0f64, 0.0, 0.0, 1.0])?.f_reshape([2, 2])?;
+    let kl = KlDivLoss {
+        reduction: KlDivReduction::BatchMean,
+        log_target: false,
+    };
+    compare(&kl.f_forward(&probs.f_log()?, &target)?, &[2.0f64.ln()])?;
+    let log_probs = Tensor::f_full([1, 1, 2], 0.5, (Kind::Double, Device::Cpu))?.f_log()?;
+    let length = Tensor::f_from_slice(&[1i64])?;
+    compare(
+        &CtcLoss::default().f_forward(&log_probs, &length, &length, &length)?,
+        &[2.0f64.ln()],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn lazy_parameters_materialize_in_the_var_store() -> Result<()> {
+    let vars = VarStore::new(Device::Cpu);
+    let root = vars.root();
+    let linear = LazyLinear::new(&(&root / "linear"), 3, true)?;
+    let conv = LazyConv2d::new(&(&root / "conv"), 4, LazyConvConfig::new([3, 3]))?;
+    let transposed =
+        LazyConvTranspose1d::new(&(&root / "transposed"), 3, LazyConvConfig::new([3]))?;
+    assert!(!linear.is_initialized()?);
+    let input = Tensor::f_ones([2, 5], (Kind::Float, Device::Cpu))?;
+    let out = linear.f_forward(&input)?;
+    assert!(linear.is_initialized()?);
+    assert_eq!(out.size(), [2, 3]);
+    assert_eq!(vars.variables()["linear.weight"].size(), [3, 5]);
+    assert!(
+        linear
+            .f_forward(&Tensor::f_ones([2, 6], (Kind::Float, Device::Cpu))?)
+            .is_err()
+    );
+    out.f_sum(None)?.f_backward()?;
+    assert!(vars.variables()["linear.weight"].grad().defined());
+    assert_eq!(
+        conv.f_forward(&Tensor::f_ones([2, 6, 6], (Kind::Float, Device::Cpu))?)?
+            .size(),
+        [4, 4, 4]
+    );
+    assert_eq!(vars.variables()["conv.weight"].size(), [4, 2, 3, 3]);
+    assert_eq!(
+        transposed
+            .f_forward(&Tensor::f_ones([2, 5], (Kind::Float, Device::Cpu))?)?
+            .size(),
+        [3, 7]
+    );
+    Ok(())
+}
+
+#[test]
+fn synchronized_batch_norm_matches_concatenated_batch() -> Result<()> {
+    use std::cell::RefCell;
+    struct Peer<'a> {
+        values: &'a Tensor,
+        mean: RefCell<Option<Tensor>>,
+    }
+    impl SyncBatchNormCollective for Peer<'_> {
+        fn all_sum(&self, local: &Tensor) -> Result<Tensor> {
+            let mut mean = self.mean.borrow_mut();
+            if let Some(mean) = mean.as_ref() {
+                let peer = self.values.f_sub(mean)?.f_square()?.f_sum_dim_intlist(
+                    &[0i64][..],
+                    false,
+                    None,
+                )?;
+                return Ok(local.f_add(&peer)?);
+            }
+            let total = local.f_add(&Tensor::f_cat(
+                &[
+                    self.values.f_sum_dim_intlist(&[0i64][..], false, None)?,
+                    Tensor::f_full(
+                        [1],
+                        self.values.size()[0],
+                        (local.f_kind()?, local.device()),
+                    )?,
+                ],
+                0,
+            )?)?;
+            let count = total.f_get(2)?.f_double_value(&[])?;
+            *mean = Some(total.f_narrow(0, 0, 2)?.f_div_scalar(count)?);
+            Ok(total)
+        }
+    }
+
+    let mut vars = VarStore::new(Device::Cpu);
+    vars.set_kind(Kind::Double);
+    let root = vars.root();
+    let config = SyncBatchNormConfig::default();
+    let synced = SyncBatchNorm::new(&(&root / "synced"), 2, config)?;
+    let baseline = SyncBatchNorm::new(&(&root / "baseline"), 2, config)?;
+    let local = Tensor::f_from_slice(&[1.0f64, 2.0, 4.0, 6.0])?
+        .f_reshape([2, 2])?
+        .set_requires_grad(true);
+    let remote = Tensor::f_from_slice(&[9.0f64, -1.0])?
+        .f_reshape([1, 2])?
+        .set_requires_grad(true);
+    let collective = Peer {
+        values: &remote,
+        mean: RefCell::new(None),
+    };
+    let actual = synced.f_forward_t(&local, true, Some(&collective))?;
+    let combined = Tensor::f_cat(&[&local, &remote], 0)?;
+    let expected = baseline
+        .f_forward_t(&combined, true, None)?
+        .f_narrow(0, 0, 2)?;
+    assert!(actual.f_allclose(&expected, 1e-9, 1e-9, false)?);
+    for (actual, expected) in [
+        (&synced.running_mean, &baseline.running_mean),
+        (&synced.running_var, &baseline.running_var),
+    ] {
+        assert!(actual.as_ref().unwrap().f_allclose(
+            expected.as_ref().unwrap(),
+            1e-9,
+            1e-9,
+            false
+        )?);
+    }
+    let grad = |x: Tensor| -> Result<Vec<Option<Tensor>>> {
+        let objective = x.f_square()?.f_sum(None)?;
+        crate::torch::autograd::grad(&[&objective], &[&local, &remote], &[], Default::default())
+    };
+    for (a, b) in grad(actual)?.into_iter().zip(grad(expected)?) {
+        assert!(a.unwrap().f_allclose(&b.unwrap(), 1e-9, 1e-9, false)?);
+    }
+    Ok(())
+}

@@ -157,3 +157,83 @@ adaptive_pool! {
     AdaptiveAvgPool2d, AdaptiveMaxPool2d, 2, adaptive_avg_pool2d, f_adaptive_max_pool2d;
     AdaptiveAvgPool3d, AdaptiveMaxPool3d, 3, adaptive_avg_pool3d, f_adaptive_max_pool3d;
 }
+
+/// Spatial max unpooling from the indices returned by the matching max pool.
+#[derive(Debug, Clone, Copy)]
+pub struct MaxUnpool<const D: usize> {
+    pub kernel_size: [i64; D],
+    pub stride: Option<[i64; D]>,
+    pub padding: [i64; D],
+}
+
+pub type MaxUnpool1d = MaxUnpool<1>;
+pub type MaxUnpool2d = MaxUnpool<2>;
+pub type MaxUnpool3d = MaxUnpool<3>;
+
+impl<const D: usize> MaxUnpool<D> {
+    pub fn new(kernel_size: [i64; D]) -> Self {
+        Self {
+            kernel_size,
+            stride: None,
+            padding: [0; D],
+        }
+    }
+
+    /// `output_size` accepts spatial sizes or the full batched output shape.
+    pub fn f_forward(
+        &self,
+        input: &Tensor,
+        indices: &Tensor,
+        output_size: Option<&[i64]>,
+    ) -> Result<Tensor> {
+        let shape = input.size();
+        anyhow::ensure!(
+            (1..=3).contains(&D) && (D + 1..=D + 2).contains(&shape.len()),
+            "invalid max unpool input rank"
+        );
+        anyhow::ensure!(
+            indices.size() == shape
+                && indices.f_kind()? == tch::Kind::Int64
+                && indices.device() == input.device(),
+            "unpool indices must be int64 and match input shape and device"
+        );
+        let stride = self.stride.unwrap_or(self.kernel_size);
+        let mut sizes = [0; D];
+        let requested = if let Some(size) = output_size {
+            anyhow::ensure!(
+                size.len() == D || size.len() == D + 2,
+                "unpool output size rank mismatch"
+            );
+            Some(&size[size.len() - D..])
+        } else {
+            None
+        };
+        for i in 0..D {
+            let (kernel, step, pad) = (self.kernel_size[i], stride[i], self.padding[i]);
+            anyhow::ensure!(
+                kernel > 0 && step > 0 && pad >= 0,
+                "invalid unpool kernel, stride or padding"
+            );
+            let default = (i128::from(shape[shape.len() - D + i]) - 1) * i128::from(step)
+                + i128::from(kernel)
+                - 2 * i128::from(pad);
+            let size = requested.map_or_else(|| i64::try_from(default), |sizes| Ok(sizes[i]))?;
+            let difference = i128::from(size) - default;
+            anyhow::ensure!(
+                size > 0 && difference.abs() < i128::from(step),
+                "invalid unpool output size at axis {i}"
+            );
+            sizes[i] = size;
+        }
+
+        Ok(match D {
+            1 => input
+                .f_unsqueeze(-1)?
+                .f_max_unpool2d(&indices.f_unsqueeze(-1)?, [sizes[0], 1])?
+                .f_squeeze_dim(-1)?,
+            2 => input.f_max_unpool2d(indices, &sizes[..])?,
+            3 => input.f_max_unpool3d(indices, &sizes[..], &stride[..], &self.padding[..])?,
+            _ => unreachable!(),
+        })
+    }
+}

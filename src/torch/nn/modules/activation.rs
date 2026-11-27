@@ -520,3 +520,80 @@ fn attention_mask(
     }
     Ok(mask)
 }
+
+#[repr(u8)]
+enum ConfiguredActivation {
+    LeakyRelu,
+    Elu,
+    Celu,
+    Softplus,
+    Hardtanh,
+}
+
+unsafe extern "C" {
+    fn trainkit_configured_activation(
+        op: ConfiguredActivation,
+        input: *const std::ffi::c_void,
+        first: f64,
+        second: f64,
+        output: *mut std::ffi::c_void,
+    ) -> *const std::ffi::c_char;
+}
+
+fn configured_activation(
+    op: ConfiguredActivation,
+    xs: &Tensor,
+    first: f64,
+    second: f64,
+) -> Result<Tensor> {
+    let mut output = Tensor::new();
+    let error = unsafe {
+        trainkit_configured_activation(
+            op,
+            xs.as_ptr().cast(),
+            first,
+            second,
+            output.as_mut_ptr().cast(),
+        )
+    };
+    if !error.is_null() {
+        anyhow::bail!(
+            "LibTorch activation: {}",
+            unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy()
+        );
+    }
+    Ok(output)
+}
+
+macro_rules! configured {
+    (@second $self:ident, $fallback:expr, $second:ident) => { $self.$second };
+    (@second $self:ident, $fallback:expr) => { $fallback };
+    ($name:ident { $first:ident = $default:expr $(, $second:ident = $other:expr)? }, $fallback:expr) => {
+        #[derive(Debug, Clone, Copy)]
+        pub struct $name {
+            pub $first: f64,
+            $(pub $second: f64,)?
+        }
+
+        impl Default for $name {
+            fn default() -> Self { Self { $first: $default, $($second: $other,)? } }
+        }
+
+        impl $name {
+            pub fn f_forward(&self, xs: &Tensor) -> Result<Tensor> {
+                configured_activation(ConfiguredActivation::$name, xs, self.$first, configured!(@second self, $fallback $(, $second)?))
+            }
+        }
+
+        impl nn::Module for $name {
+            fn forward(&self, xs: &Tensor) -> Tensor {
+                self.f_forward(xs).expect(concat!(stringify!($name), " forward"))
+            }
+        }
+    };
+}
+configured!(LeakyRelu { negative_slope = 0.01 }, 0.0);
+configured!(Elu { alpha = 1.0 }, 0.0);
+configured!(Celu { alpha = 1.0 }, 0.0);
+configured!(Softplus { beta = 1.0, threshold = 20.0 }, 0.0);
+configured!(Hardtanh { min_val = -1.0, max_val = 1.0 }, 0.0);

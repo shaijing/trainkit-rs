@@ -4,11 +4,16 @@ use anyhow::Result;
 use tch::{Tensor, nn};
 
 pub mod activation;
+pub mod batchnorm;
 pub mod channelshuffle;
+pub mod container;
+pub mod conv;
+pub mod distance;
 pub mod dropout;
 pub mod flatten;
 pub mod fold;
 pub mod instancenorm;
+pub mod lazy;
 pub mod linear;
 pub mod loss;
 pub mod normalization;
@@ -18,9 +23,14 @@ pub mod pooling;
 pub mod rnn;
 pub mod sparse;
 pub mod transformer;
+pub mod upsampling;
 
 pub use activation::*;
+pub use batchnorm::*;
 pub use channelshuffle::*;
+pub use container::*;
+pub use conv::*;
+pub use distance::*;
 pub use dropout::*;
 pub use flatten::*;
 pub use fold::*;
@@ -34,6 +44,7 @@ pub use pooling::*;
 pub use rnn::*;
 pub use sparse::*;
 pub use transformer::*;
+pub use upsampling::*;
 
 fn copy_optional(target: &mut Option<Tensor>, source: &Option<Tensor>) -> Result<()> {
     if let (Some(target), Some(source)) = (target, source) {

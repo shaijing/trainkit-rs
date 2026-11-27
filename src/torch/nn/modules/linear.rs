@@ -69,3 +69,5 @@ pub(super) fn reset_matrix(matrix: &mut Tensor) -> Result<()> {
     }
     Ok(())
 }
+
+pub use super::lazy::LazyLinear;

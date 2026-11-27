@@ -163,3 +163,153 @@ impl HuberLoss {
         Ok(input.f_huber_loss(target, self.reduction, self.delta)?)
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub enum KlDivReduction {
+    None,
+    Mean,
+    Sum,
+    BatchMean,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct KlDivLoss {
+    pub reduction: KlDivReduction,
+    pub log_target: bool,
+}
+
+impl Default for KlDivLoss {
+    fn default() -> Self {
+        Self {
+            reduction: KlDivReduction::Mean,
+            log_target: false,
+        }
+    }
+}
+
+impl KlDivLoss {
+    pub fn f_forward(&self, input_log_probs: &Tensor, target: &Tensor) -> Result<Tensor> {
+        let reduction = match self.reduction {
+            KlDivReduction::None => Reduction::None,
+            KlDivReduction::Mean => Reduction::Mean,
+            KlDivReduction::Sum | KlDivReduction::BatchMean => Reduction::Sum,
+        };
+        let loss = input_log_probs.f_kl_div(target, reduction, self.log_target)?;
+        if matches!(self.reduction, KlDivReduction::BatchMean)
+            && let Some(batch) = input_log_probs.size().first()
+        {
+            Ok(loss.f_div_scalar(*batch)?)
+        } else {
+            Ok(loss)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CtcLoss {
+    pub blank: i64,
+    pub reduction: Reduction,
+    pub zero_infinity: bool,
+}
+
+impl Default for CtcLoss {
+    fn default() -> Self {
+        Self {
+            blank: 0,
+            reduction: Reduction::Mean,
+            zero_infinity: false,
+        }
+    }
+}
+
+impl CtcLoss {
+    pub fn f_forward(
+        &self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        input_lengths: &Tensor,
+        target_lengths: &Tensor,
+    ) -> Result<Tensor> {
+        Ok(Tensor::f_ctc_loss_tensor(
+            log_probs,
+            targets,
+            input_lengths,
+            target_lengths,
+            self.blank,
+            self.reduction,
+            self.zero_infinity,
+        )?)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TripletMarginLoss {
+    pub margin: f64,
+    pub p: f64,
+    pub eps: f64,
+    pub swap: bool,
+    pub reduction: Reduction,
+}
+
+impl Default for TripletMarginLoss {
+    fn default() -> Self {
+        Self {
+            margin: 1.0,
+            p: 2.0,
+            eps: 1e-6,
+            swap: false,
+            reduction: Reduction::Mean,
+        }
+    }
+}
+
+impl TripletMarginLoss {
+    pub fn f_forward(
+        &self,
+        anchor: &Tensor,
+        positive: &Tensor,
+        negative: &Tensor,
+    ) -> Result<Tensor> {
+        anyhow::ensure!(
+            self.margin.is_finite() && self.margin > 0.0,
+            "triplet margin must be positive"
+        );
+        Ok(Tensor::f_triplet_margin_loss(
+            anchor,
+            positive,
+            negative,
+            self.margin,
+            self.p,
+            self.eps,
+            self.swap,
+            self.reduction,
+        )?)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CosineEmbeddingLoss {
+    pub margin: f64,
+    pub reduction: Reduction,
+}
+
+impl Default for CosineEmbeddingLoss {
+    fn default() -> Self {
+        Self {
+            margin: 0.0,
+            reduction: Reduction::Mean,
+        }
+    }
+}
+
+impl CosineEmbeddingLoss {
+    pub fn f_forward(&self, input1: &Tensor, input2: &Tensor, target: &Tensor) -> Result<Tensor> {
+        Ok(Tensor::f_cosine_embedding_loss(
+            input1,
+            input2,
+            target,
+            self.margin,
+            self.reduction,
+        )?)
+    }
+}
