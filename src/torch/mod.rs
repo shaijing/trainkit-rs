@@ -5,6 +5,7 @@ pub mod foreach;
 mod inference_mode;
 pub mod kernels;
 pub mod models;
+pub mod nn;
 pub mod optim;
 
 pub use amp::autocast;
