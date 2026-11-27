@@ -4,6 +4,9 @@ use anyhow::{Result, bail};
 use tch::Tensor;
 
 pub mod autocast;
+mod grad_scaler;
+
+pub use grad_scaler::{GradScaler, GradScalerConfig, GradScalerState, UnscaledGradients};
 
 unsafe extern "C" {
     fn can_amp_foreach_non_finite_check_and_unscale(
