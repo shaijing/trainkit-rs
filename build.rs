@@ -1,12 +1,12 @@
 use std::{env, path::PathBuf};
 
 fn main() {
-    let foreach_api = "src/torch/foreach/bridge.cpp";
+    let foreach_api = "cpp/torch/foreach/bridge.cpp";
     println!("cargo:rerun-if-changed={foreach_api}");
-    println!("cargo:rerun-if-changed=src/torch/foreach/error.h");
-    let autocast_source = "src/torch/amp/autocast.cpp";
+    println!("cargo:rerun-if-changed=cpp/torch/foreach/error.h");
+    let autocast_source = "cpp/torch/amp/autocast.cpp";
     println!("cargo:rerun-if-changed={autocast_source}");
-    let flash_bridge = "src/torch/flash_attention/bridge.cpp";
+    let flash_bridge = "cpp/torch/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=LIBTORCH");
     println!("cargo:rerun-if-env-changed=LIBTORCH_CXX11_ABI");
