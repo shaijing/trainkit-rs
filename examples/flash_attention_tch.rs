@@ -47,7 +47,7 @@ fn check_tch() -> Result<()> {
     // Exercise the current-stream bridge independently of legacy stream zero.
     let _stream = PooledStream::enter(0)?;
     for kind in [Kind::Half, Kind::BFloat16] {
-        check_separate(kind, device)?;
+        check_separate(kind, device, false)?;
         check_packed(kind, device)?;
         check_varlen(kind, device)?;
         check_decode(kind, device, 1, 64)?;
@@ -55,6 +55,10 @@ fn check_tch() -> Result<()> {
     check_decode(Kind::BFloat16, device, 17, 256)?;
     check_combine_and_schedule(device)?;
     check_vit(device)?;
+    for kind in [Kind::Half, Kind::BFloat16] {
+        check_separate(kind, device, true)?;
+        println!("tch non-default stream D128 causal GQA {kind:?} passed");
+    }
     println!(
         "PyTorch non-default stream, Autograd, packed/varlen/cache, combine, scheduler reuse, and ViT passed"
     );
@@ -81,16 +85,18 @@ impl Drop for PooledStream {
     }
 }
 
-fn check_separate(kind: Kind, device: Device) -> Result<()> {
-    let q = (Tensor::randn([2, 33, 4, 64], (kind, device)) * 0.5).set_requires_grad(true);
-    let k = (Tensor::randn([2, 47, 2, 64], (kind, device)) * 0.5).set_requires_grad(true);
-    let v = Tensor::randn([2, 47, 2, 64], (kind, device)).set_requires_grad(true);
+fn check_separate(kind: Kind, device: Device, causal: bool) -> Result<()> {
+    let (queries, keys, dim) = if causal { (64, 64, 128) } else { (33, 47, 64) };
+    let q = (Tensor::randn([2, queries, 4, dim], (kind, device)) * 0.5).set_requires_grad(true);
+    let k = (Tensor::randn([2, keys, 2, dim], (kind, device)) * 0.5).set_requires_grad(true);
+    let v = Tensor::randn([2, keys, 2, dim], (kind, device)).set_requires_grad(true);
     let (out, lse) = flash_attn(
         &q,
         &k,
         &v,
         FlashAttentionOptions {
-            deterministic: true,
+            causal,
+            deterministic: !causal,
             ..Default::default()
         },
         Default::default(),
@@ -110,7 +116,11 @@ fn check_separate(kind: Kind, device: Device) -> Result<()> {
     let v_ref = reference[2]
         .transpose(1, 2)
         .repeat_interleave_self_int(2, Some(1), None);
-    let scores = q_ref.matmul(&k_ref.transpose(-2, -1)) / 8.0;
+    let mut scores = q_ref.matmul(&k_ref.transpose(-2, -1)) / (dim as f64).sqrt();
+    if causal {
+        let upper = Tensor::ones([queries, keys], (Kind::Bool, device)).triu(1);
+        scores = scores.masked_fill(&upper, f64::NEG_INFINITY);
+    }
     let expected = scores
         .softmax(-1, Kind::Float)
         .matmul(&v_ref)

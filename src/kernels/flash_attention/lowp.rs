@@ -69,6 +69,7 @@ pub struct LowpPlan {
     pub(super) spans: [usize; 4],
     pub(crate) shapes: [[usize; 4]; 2],
     pub(super) training_compatible: bool,
+    pub(super) dense_training: bool,
     pub(super) descriptor: ForwardProblem,
     pub(super) page_table: Option<DeviceBuffer<i32>>,
     lse_elements: usize,
@@ -221,6 +222,7 @@ impl LowpFlashAttention {
             )?
         };
         plan.training_compatible = true;
+        plan.dense_training = metadata == SequenceMetadata::default();
         Ok(plan)
     }
 
@@ -362,6 +364,7 @@ impl LowpFlashAttention {
             spans,
             shapes: [q_shape, k_shape],
             training_compatible: false,
+            dense_training: false,
             lse_elements,
             schedule,
         })
@@ -518,13 +521,22 @@ impl LowpFlashAttention {
         if plan.lse_elements == 0 {
             return Ok(());
         }
-        let launch = self
-            .module
-            .prepare_flash_attention_lowp(LaunchConfig3D::new(
-                plan.schedule.grid(),
-                (plan.schedule.block_threads(), 1, 1),
-                plan.schedule.shared_bytes(),
-            ))?;
+        let config = LaunchConfig3D::new(
+            plan.schedule.grid(),
+            (plan.schedule.block_threads(), 1, 1),
+            plan.schedule.shared_bytes(),
+        );
+        let (decode_launch, general_launch) = if plan.schedule.uses_wide_decode() {
+            (
+                Some(self.module.prepare_flash_attention_decode_d128(config)?),
+                None,
+            )
+        } else {
+            (
+                None,
+                Some(self.module.prepare_flash_attention_lowp(config)?),
+            )
+        };
         let page_lease = plan
             .page_table
             .as_ref()
@@ -540,22 +552,30 @@ impl LowpFlashAttention {
             plan.sequences.storage().acquire(stream, false, false)?,
         ];
         let scheduled = plan.schedule.begin(stream)?;
-        // SAFETY: The plan bounds every address within the validated spans and
-        // gives each query a distinct output and LSE address. Storage lives
-        // through kernel completion via the leases.
-        let submitted = unsafe {
-            self.module.flash_attention_lowp(
-                stream,
-                &launch,
-                query.cu_deviceptr() as *const u16,
-                key.cu_deviceptr() as *const u16,
-                value.cu_deviceptr() as *const u16,
-                output.cu_deviceptr() as *mut u16,
-                lse.cu_deviceptr() as *mut f32,
-                plan.problem.cu_deviceptr() as *const ForwardProblem,
-                plan.sequences.cu_deviceptr() as *const Sequence,
-                scheduled.device_ptr(),
-            )
+        macro_rules! submit {
+            ($kernel:ident, $launch:expr) => {
+                // SAFETY: The plan bounds every address within the validated
+                // spans, and leases keep storage alive until completion.
+                unsafe {
+                    self.module.$kernel(
+                        stream,
+                        $launch,
+                        query.cu_deviceptr() as *const u16,
+                        key.cu_deviceptr() as *const u16,
+                        value.cu_deviceptr() as *const u16,
+                        output.cu_deviceptr() as *mut u16,
+                        lse.cu_deviceptr() as *mut f32,
+                        plan.problem.cu_deviceptr() as *const ForwardProblem,
+                        plan.sequences.cu_deviceptr() as *const Sequence,
+                        scheduled.device_ptr(),
+                    )
+                }
+            };
+        }
+        let submitted = if let Some(launch) = &decode_launch {
+            submit!(flash_attention_decode_d128, launch)
+        } else {
+            submit!(flash_attention_lowp, general_launch.as_ref().unwrap())
         };
         let submitted = submitted.map_err(anyhow::Error::from).and_then(|()| {
             self.combine.finish_forward(

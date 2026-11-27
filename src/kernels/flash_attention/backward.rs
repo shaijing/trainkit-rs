@@ -14,17 +14,20 @@ use super::metadata::{ForwardProblem, Sequence};
 #[derive(Debug)]
 pub struct LowpFlashAttentionBackward {
     module: kernels::LoadedModule,
+    sm89: bool,
 }
 
 impl LowpFlashAttentionBackward {
     pub fn load(context: &Arc<CudaContext>) -> Result<Self> {
+        let capability = context.compute_capability()?;
         ensure!(
-            context.compute_capability()? >= (8, 0),
+            capability >= (8, 0),
             "low-precision attention backward requires SM80 or newer"
         );
         // SAFETY: The crate's CUDA Oxide bundle defines the launch ABI below.
         Ok(Self {
             module: unsafe { kernels::load(context)? },
+            sm89: capability == (8, 9),
         })
     }
 
@@ -57,8 +60,8 @@ impl LowpFlashAttentionBackward {
     /// Each layout gives element strides in B/S/H order. The last dimension
     /// is contiguous, and packed tensors ignore the batch stride.
     ///
-    /// Every gradient element contains the ordered FP32 accumulation rounded
-    /// to the input dtype. Unused physical rows receive zero. The gaps between
+    /// Gradient elements are accumulated in FP32 and rounded to the input dtype.
+    /// Deterministic mode uses an ordered accumulation. Unused physical rows receive zero. The gaps between
     /// logical rows are preserved. dQ/dK/dV must be distinct and must have
     /// internally non-overlapping layouts. Deterministic mode follows the
     /// reference's restriction to rounded head dimensions below 256.
@@ -197,6 +200,32 @@ impl LowpFlashAttentionBackward {
             work.wrapping_add(spans[0]),
             work.wrapping_add(spans[0] + spans[1]),
         ];
+        let dense_strides = |[_, rows, heads, dim]: [usize; 4]| {
+            [
+                rows as u64 * heads as u64 * dim as u64,
+                heads as u64 * dim as u64,
+                dim as u64,
+            ]
+        };
+        let q_dense = dense_strides(q_shape);
+        let kv_dense = dense_strides(kv_shape);
+        let fused = self.sm89
+            && !deterministic
+            && plan.dense_training
+            && p.head_dim == 128
+            && p.num_heads > p.num_kv_heads
+            && p.causal != 0
+            && p.window_left < 0
+            && p.softcap == 0.0
+            && p.max_seqlen_q == p.max_seqlen_k
+            && p.max_seqlen_k % 32 == 0
+            && [p.q_strides, p.k_strides, p.v_strides, p.o_strides]
+                == [q_dense, kv_dense, kv_dense, q_dense]
+            && [db, ds, dh] == q_dense
+            && strides == [q_dense, kv_dense, kv_dense]
+            && inputs
+                .into_iter()
+                .all(|buffer| buffer.cu_deviceptr() % 16 == 0);
         let work_block = (128, 1, 1);
         let submitted = (|| -> Result<()> {
             if run_tiles {
@@ -210,19 +239,8 @@ impl LowpFlashAttentionBackward {
                         work_block,
                         0,
                     ))?;
-                let dq_launch = self.module.prepare_backward_query(LaunchConfig3D::new(
-                    (q_ctas, p.num_heads, p.batch_size),
-                    work_block,
-                    0,
-                ))?;
-                let kv_launch = self.module.prepare_backward_kv(LaunchConfig3D::new(
-                    (k_ctas, p.num_kv_heads, p.batch_size),
-                    work_block,
-                    0,
-                ))?;
                 // SAFETY: The plan bounds every source and destination.
-                // Each tile owns a disjoint FP32 slice. Stream order publishes
-                // the row statistics before use in either gradient pass.
+                // Stream order publishes the row statistics before the gradient passes.
                 unsafe {
                     self.module.backward_preprocess(
                         stream,
@@ -237,14 +255,45 @@ impl LowpFlashAttentionBackward {
                         ds,
                         dh,
                     )?;
-                    self.module.backward_query(
-                        stream, &dq_launch, q, k, v, dout, stats, grads[0], problem, sequences, db,
-                        ds, dh, dqb, dqs, dqh,
-                    )?;
-                    self.module.backward_kv(
-                        stream, &kv_launch, q, k, v, dout, stats, grads[1], grads[2], problem,
-                        sequences, db, ds, dh, dkb, dks, dkh, dvb, dvs, dvh,
-                    )?;
+                }
+                if fused {
+                    let launch = self
+                        .module
+                        .prepare_backward_fused_d128(LaunchConfig3D::new(
+                            (p.max_seqlen_k / 32, p.num_heads, p.batch_size),
+                            work_block,
+                            0,
+                        ))?;
+                    // SAFETY: The dense layout and sequence predicates above match the
+                    // fused kernel's indexing. Stream order publishes zeroed FP32 gradients.
+                    unsafe {
+                        self.module.backward_fused_d128(
+                            stream, &launch, q, k, v, dout, stats, grads[0], grads[1], grads[2],
+                            problem, sequences, ds,
+                        )?;
+                    }
+                } else {
+                    let dq_launch = self.module.prepare_backward_query(LaunchConfig3D::new(
+                        (q_ctas, p.num_heads, p.batch_size),
+                        work_block,
+                        0,
+                    ))?;
+                    let kv_launch = self.module.prepare_backward_kv(LaunchConfig3D::new(
+                        (k_ctas, p.num_kv_heads, p.batch_size),
+                        work_block,
+                        0,
+                    ))?;
+                    // SAFETY: Each tile owns a disjoint FP32 slice of the checked spans.
+                    unsafe {
+                        self.module.backward_query(
+                            stream, &dq_launch, q, k, v, dout, stats, grads[0], problem, sequences,
+                            db, ds, dh, dqb, dqs, dqh,
+                        )?;
+                        self.module.backward_kv(
+                            stream, &kv_launch, q, k, v, dout, stats, grads[1], grads[2], problem,
+                            sequences, db, ds, dh, dkb, dks, dkh, dvb, dvs, dvh,
+                        )?;
+                    }
                 }
             }
             for i in 0..3 {

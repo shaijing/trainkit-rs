@@ -1,9 +1,13 @@
 //! Check cache updates and RoPE against an independent CPU attention reference.
 
+mod flash_attention_bench_support;
 mod flash_attention_test_support;
 
 use anyhow::{Result, ensure};
+use clap::{Parser, ValueEnum};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
+use flash_attention_bench_support::{ITERATIONS, SEED, TRIALS, WARMUP, dtype_name, measure};
+use serde_json::json;
 use trainkit::kernels::flash_attention::{
     cache::{
         CacheAppend, CacheAppendConfig, CacheMetadata, LowpFlashAttentionCache, PageTable,
@@ -32,18 +36,60 @@ const NEW_PACKED: [i32; 3] = [0, 4, 6];
 const ROTARY_POSITIONS: [i32; 2] = [5, 8];
 const SENTINEL: u16 = 0x7fc1;
 
+#[derive(Parser)]
+struct Args {
+    /// Measure cache forward latency, including split combine when selected.
+    #[arg(long)]
+    bench: bool,
+    /// Measure only this decode case.
+    #[arg(long, value_enum, requires = "bench")]
+    bench_case: Option<BenchCase>,
+    /// Measure only this cache layout.
+    #[arg(long, value_enum, requires = "bench")]
+    bench_layout: Option<BenchLayout>,
+    /// Measure only this split request (0 for auto).
+    #[arg(long, value_enum, requires = "bench")]
+    bench_splits: Option<BenchSplits>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BenchCase {
+    LongBf16,
+    ShortBf16,
+    ShortFp16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BenchLayout {
+    Dense,
+    Paged,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BenchSplits {
+    #[value(name = "0", alias = "auto")]
+    Auto = 0,
+    #[value(name = "1")]
+    One = 1,
+    #[value(name = "8")]
+    Eight = 8,
+}
+
 fn main() -> Result<()> {
+    let args = Args::parse();
     let context = CudaContext::new(0)?;
     let stream = context.default_stream();
     let attention = LowpFlashAttention::load(&context)?;
     let cache = LowpFlashAttentionCache::load(&context)?;
-    if std::env::args().nth(1).as_deref() == Some("--bench") {
-        return benchmark(&context, &stream, &attention, &cache);
+    if args.bench {
+        return benchmark(&stream, &attention, &cache, &args);
     }
     for dtype in [LowpDType::F16, LowpDType::BF16] {
         run_case(&stream, &attention, &cache, dtype, false, false)?;
         run_case(&stream, &attention, &cache, dtype, false, true)?;
         run_case(&stream, &attention, &cache, dtype, true, true)?;
+        check_long_decode(&stream, &attention, &cache, dtype, false)?;
+        check_long_decode(&stream, &attention, &cache, dtype, true)?;
     }
     check_paged_zero_capacity(&stream, &attention, &cache)?;
     check_wide_append(&stream, &attention, &cache)?;
@@ -51,6 +97,171 @@ fn main() -> Result<()> {
     drop(attention);
     drop(stream);
     flash_attention_test_support::finish(&context)
+}
+
+fn check_long_decode(
+    stream: &CudaStream,
+    attention: &LowpFlashAttention,
+    cache: &LowpFlashAttentionCache,
+    dtype: LowpDType,
+    paged: bool,
+) -> Result<()> {
+    const B: usize = 2;
+    const K: usize = 4096;
+    const H: usize = 4;
+    const HK: usize = 2;
+    const D: usize = 128;
+    const PAGE: usize = 128;
+    const PAGES_PER_BATCH: usize = K / PAGE;
+    const PAGE_COUNT: usize = B * PAGES_PER_BATCH;
+    let config = LowpConfig {
+        batch_size: B,
+        max_query_len: 1,
+        max_key_len: K,
+        num_heads: H,
+        num_kv_heads: HK,
+        head_dim: D,
+        dtype,
+        causal: true,
+        scale: None,
+        window_left: None,
+        window_right: None,
+        attention_chunk: 0,
+        softcap: None,
+    };
+    let pages: [i32; PAGE_COUNT] = core::array::from_fn(|i| ((i * 7 + 3) % PAGE_COUNT) as i32);
+    // Left padding crosses a physical page within a K32 stage. The second
+    // sequence starts on a page boundary and ends in a partial stage.
+    let leftpad = [3, 0];
+    let used = [4081, 191];
+    let metadata = CacheMetadata {
+        cache_batches: B,
+        page_table: paged.then_some(PageTable {
+            entries: &pages,
+            row_stride: PAGES_PER_BATCH,
+            page_count: PAGE_COUNT,
+            page_size: PAGE,
+        }),
+        kv_batch_idx: None,
+        cu_seqlens_q: None,
+        seqused_q: None,
+        seqused_k: Some(&used),
+        leftpad_k: Some(&leftpad),
+    };
+    let cache_rows = if paged { PAGE } else { K };
+    let k_stride = HK * D + usize::from(!paged);
+    let v_stride = k_stride + 8;
+    let layouts = StridedLayouts {
+        query: [H * D, H * D, D],
+        key: [cache_rows * k_stride, k_stride, D],
+        value: [cache_rows * v_stride, v_stride, D],
+        output: [H * D, H * D, D],
+    };
+    let mut seed = 0x4f13_e682;
+    let query = samples(&mut seed, B * H * D, dtype);
+    let key = samples(&mut seed, B * K * k_stride, dtype);
+    let value = samples(&mut seed, B * K * v_stride, dtype);
+    let q = DeviceBuffer::from_host(stream, &query)?;
+    let mut k = DeviceBuffer::from_host(stream, &key)?;
+    let mut v = DeviceBuffer::from_host(stream, &value)?;
+
+    let mut expected_out = vec![0.0_f64; query.len()];
+    let mut expected_lse = vec![0.0_f64; B * H];
+    for batch in 0..B {
+        let rows: Vec<_> = (leftpad[batch] as usize..used[batch] as usize)
+            .map(|token| {
+                if paged {
+                    let page = pages[batch * PAGES_PER_BATCH + token / PAGE] as usize;
+                    page * PAGE + token % PAGE
+                } else {
+                    batch * K + token
+                }
+            })
+            .collect();
+        for head in 0..H {
+            let q_head = batch * H + head;
+            let kv_channel = head / (H / HK) * D;
+            let q_row = &query[q_head * D..(q_head + 1) * D];
+            let mut weights = Vec::with_capacity(rows.len());
+            for &row in &rows {
+                let start = row * k_stride + kv_channel;
+                let score = q_row
+                    .iter()
+                    .zip(&key[start..start + D])
+                    .map(|(&q, &k)| decode(q, dtype) * decode(k, dtype))
+                    .sum::<f64>();
+                weights.push((score / (D as f64).sqrt()).exp());
+            }
+            let norm = weights.iter().sum::<f64>();
+            expected_lse[q_head] = norm.ln();
+            for (&row, weight) in rows.iter().zip(weights) {
+                let start = row * v_stride + kv_channel;
+                for (out, &v) in expected_out[q_head * D..(q_head + 1) * D]
+                    .iter_mut()
+                    .zip(&value[start..start + D])
+                {
+                    *out += weight / norm * decode(v, dtype);
+                }
+            }
+        }
+    }
+
+    for splits in [1, 8, 0] {
+        let plan = cache.prepare_with_schedule(
+            attention,
+            stream,
+            config,
+            layouts,
+            metadata,
+            None,
+            ScheduleOptions {
+                num_splits: Some(splits),
+                sm_margin: 0,
+            },
+        )?;
+        if splits == 0 && stream.context().compute_capability()? == (8, 9) && plan.num_splits() > 2
+        {
+            let effective = plan.splits_per_sequence();
+            ensure!(
+                effective[0] == plan.num_splits() && effective[1] < effective[0],
+                "auto split should use the long sequence's budget and cap the shorter sequence"
+            );
+        }
+        for _ in 0..2 {
+            let mut out = DeviceBuffer::from_host(stream, &vec![SENTINEL; query.len()])?;
+            let mut lse = DeviceBuffer::from_host(stream, &vec![f32::NAN; plan.lse_elements()])?;
+            cache.forward(
+                attention, stream, &plan, &q, &mut k, &mut v, &mut out, &mut lse, None,
+            )?;
+            for (i, (&actual, &expected)) in lse
+                .to_host_vec(stream)?
+                .iter()
+                .zip(&expected_lse)
+                .enumerate()
+            {
+                ensure!(
+                    (f64::from(actual) - expected).abs() < 0.00002,
+                    "D128 decode LSE mismatch at {i}, {dtype:?}, paged={paged}, splits={splits}: {actual} vs {expected}"
+                );
+            }
+            for (i, (&actual, &expected)) in out
+                .to_host_vec(stream)?
+                .iter()
+                .zip(&expected_out)
+                .enumerate()
+            {
+                let actual = decode(actual, dtype);
+                ensure!(
+                    (actual - expected).abs() < 0.002,
+                    "D128 decode output mismatch at {i}, {dtype:?}, paged={paged}, splits={splits}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+    println!(
+        "{dtype:?} D128 long decode paged={paged}: split 1/8/auto output, LSE and plan reuse passed"
+    );
+    Ok(())
 }
 
 fn check_paged_zero_capacity(
@@ -207,23 +418,61 @@ fn check_wide_append(
 }
 
 fn benchmark(
-    context: &CudaContext,
     stream: &CudaStream,
     attention: &LowpFlashAttention,
     cache: &LowpFlashAttentionCache,
+    args: &Args,
 ) -> Result<()> {
-    const WARMUP: usize = 20;
-    const ITERATIONS: usize = 100;
-    const TRIALS: usize = 5;
+    let context = stream.context();
+    println!(
+        "{}",
+        json!({
+            "implementation": "CUDA Oxide",
+            "api": "Native LowpFlashAttentionCache::forward",
+            "device": context.device_name()?,
+            "capability": context.compute_capability()?,
+            "sm_count": context.multiprocessor_count()?,
+            "seed": SEED,
+            "input_distribution": "signed discrete lowp magnitudes 1/4, 1/2, 1",
+            "warmup": WARMUP,
+            "iterations": ITERATIONS,
+            "trials": TRIALS,
+            "timing": "CUDA events on the current stream",
+            "boundary": "one cache forward call, including split combine where applicable",
+            "preallocated": "Q/K/V/O/LSE and reusable cache plan with scheduler metadata",
+            "cache_append": false,
+        })
+    );
+    for (case, keys, dtype) in [
+        (BenchCase::LongBf16, 4096, LowpDType::BF16),
+        (BenchCase::ShortBf16, 128, LowpDType::BF16),
+        (BenchCase::ShortFp16, 128, LowpDType::F16),
+    ] {
+        if args.bench_case.is_none_or(|requested| requested == case) {
+            benchmark_case(stream, attention, cache, args, case, keys, dtype)?;
+        }
+    }
+    Ok(())
+}
+
+fn benchmark_case(
+    stream: &CudaStream,
+    attention: &LowpFlashAttention,
+    cache: &LowpFlashAttentionCache,
+    args: &Args,
+    case: BenchCase,
+    keys: usize,
+    dtype: LowpDType,
+) -> Result<()> {
     const PAGE_SIZE: usize = 128;
     let cfg = LowpConfig {
         batch_size: 4,
         max_query_len: 1,
-        max_key_len: 4096,
+        max_key_len: keys,
         num_heads: 16,
         num_kv_heads: 4,
         head_dim: 128,
-        dtype: LowpDType::BF16,
+        dtype,
         causal: true,
         scale: None,
         window_left: None,
@@ -250,25 +499,20 @@ fn benchmark(
         })
         .collect();
     let lengths = vec![keys as i32; batch];
-    let mut seed = 2026;
+    let mut seed = SEED;
     let q = DeviceBuffer::from_host(stream, &samples(&mut seed, q_count, cfg.dtype))?;
     let mut k = DeviceBuffer::from_host(stream, &samples(&mut seed, kv_count, cfg.dtype))?;
     let mut v = DeviceBuffer::from_host(stream, &samples(&mut seed, kv_count, cfg.dtype))?;
     let mut out = DeviceBuffer::zeroed(stream, q_count)?;
     let mut lse = DeviceBuffer::zeroed(stream, batch * queries * q_heads)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "implementation": "CUDA Oxide",
-            "device": context.device_name()?,
-            "capability": context.compute_capability()?,
-            "sm_count": context.multiprocessor_count()?,
-            "dtype": "bf16", "seed": 2026, "warmup": WARMUP,
-            "iterations": ITERATIONS, "trials": TRIALS,
-            "timing": "CUDA events on the current stream",
-        })
-    );
-    for paged in [false, true] {
+    for layout in [BenchLayout::Dense, BenchLayout::Paged] {
+        if args
+            .bench_layout
+            .is_some_and(|requested| requested != layout)
+        {
+            continue;
+        }
+        let paged = layout == BenchLayout::Paged;
         let k_rows = if paged { PAGE_SIZE } else { keys };
         let layouts = StridedLayouts {
             query: [queries * q_heads * dim, q_heads * dim, dim],
@@ -292,6 +536,13 @@ fn benchmark(
         };
         let mut unsplit: Option<(Vec<u16>, Vec<f32>)> = None;
         for splits in [1, 8, 0] {
+            let selected = args
+                .bench_splits
+                .is_none_or(|requested| requested as u32 == splits);
+            // Always compute the unsplit reference, including for a targeted split run.
+            if !selected && splits != 1 {
+                continue;
+            }
             let plan = cache.prepare_with_schedule(
                 attention,
                 stream,
@@ -322,40 +573,29 @@ fn benchmark(
             } else {
                 unsplit = Some(actual);
             }
-            let mut step = || {
+            if !selected {
+                continue;
+            }
+            let stats = measure(stream, batch * queries, || {
                 cache.forward(
                     attention, stream, &plan, &q, &mut k, &mut v, &mut out, &mut lse, None,
                 )
-            };
-            for _ in 0..WARMUP {
-                step()?;
-            }
-            stream.synchronize()?;
-            let mut trials = [0.0_f32; TRIALS];
-            for sample in &mut trials {
-                let start = stream.record_event(Some(0))?;
-                for _ in 0..ITERATIONS {
-                    step()?;
-                }
-                let end = stream.record_event(Some(0))?;
-                *sample = start.elapsed_ms(&end)? / ITERATIONS as f32;
-            }
-            let mut ordered = trials;
-            ordered.sort_unstable_by(f32::total_cmp);
-            let median = ordered[TRIALS / 2];
-            println!(
-                "{}",
-                serde_json::json!({
-                    "mode": if paged { "paged" } else { "dense" },
-                    "batch": batch, "query_len": queries, "key_len": keys,
-                    "q_heads": q_heads, "kv_heads": kv_heads, "head_dim": dim, "causal": true,
-                    "splits": splits, "resolved_splits": plan.num_splits(),
-                    "splits_per_sequence": plan.splits_per_sequence(),
-                    "page_size": paged.then_some(PAGE_SIZE), "scheduler_reused": true,
-                    "mean_ms_per_iteration_by_trial": trials, "median_ms": median,
-                    "query_tokens_per_second": (batch * queries) as f32 * 1000.0 / median,
-                })
-            );
+            })?;
+            let mut row = json!({
+                "mode": layout.to_possible_value().unwrap().get_name(),
+                "case": case.to_possible_value().unwrap().get_name(),
+                "stage": "cache_forward",
+                "dtype": dtype_name(dtype),
+                "batch": batch, "query_len": queries, "key_len": keys,
+                "q_heads": q_heads, "kv_heads": kv_heads, "head_dim": dim, "causal": true,
+                "splits": splits, "resolved_splits": plan.num_splits(),
+                "splits_per_sequence": plan.splits_per_sequence(),
+                "page_size": paged.then_some(PAGE_SIZE), "scheduler_reused": true,
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(stats.as_object().unwrap().clone());
+            println!("{row}");
         }
     }
     Ok(())

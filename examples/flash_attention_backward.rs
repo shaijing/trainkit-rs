@@ -1,12 +1,14 @@
 //! Validate CUDA Oxide attention gradients against an independent FP64 oracle.
 
+mod flash_attention_bench_support;
 mod flash_attention_test_support;
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer};
+use flash_attention_bench_support::{ITERATIONS, SEED, TRIALS, WARMUP, dtype_name, measure};
 use serde_json::json;
 use trainkit::kernels::flash_attention::backward::LowpFlashAttentionBackward;
 use trainkit::kernels::flash_attention::lowp::{
@@ -32,9 +34,36 @@ struct Case<'a> {
 
 #[derive(Parser)]
 struct Args {
-    /// Measure the pinned C++ reference benchmark's two training shapes.
+    /// Measure forward, backward, and training-step CUDA event latencies.
     #[arg(long)]
     bench: bool,
+    /// Measure only this training case.
+    #[arg(long, value_enum, requires = "bench")]
+    bench_case: Option<BenchCase>,
+    /// Measure only this stage.
+    #[arg(long, value_enum, requires = "bench")]
+    bench_stage: Option<BenchStage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BenchCase {
+    #[value(name = "d64-bf16")]
+    D64Bf16,
+    #[value(name = "d128-causal-bf16")]
+    D128CausalBf16,
+    #[value(name = "d64-fp16")]
+    D64Fp16,
+    #[value(name = "short-bf16")]
+    ShortBf16,
+    #[value(name = "short-fp16")]
+    ShortFp16,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BenchStage {
+    Forward,
+    Backward,
+    Step,
 }
 
 fn main() -> Result<()> {
@@ -44,7 +73,7 @@ fn main() -> Result<()> {
     let forward = LowpFlashAttention::load(&context)?;
     let backward = LowpFlashAttentionBackward::load(&context)?;
     if args.bench {
-        return benchmark(&forward, &backward, &stream);
+        return benchmark(&forward, &backward, &stream, &args);
     }
     let mut seed = 0x7a2b_77a1;
     for dtype in [LowpDType::F16, LowpDType::BF16] {
@@ -173,8 +202,30 @@ fn main() -> Result<()> {
             },
         ];
         for case in cases {
-            check_case(&forward, &backward, &stream, &mut seed, case)?;
+            check_case(&forward, &backward, &stream, &mut seed, case, false)?;
         }
+        // Use a separate seed so the existing gradient cases keep their inputs.
+        let mut fused_seed = 0x7a2b_77a1;
+        check_case(
+            &forward,
+            &backward,
+            &stream,
+            &mut fused_seed,
+            Case {
+                name: "dense causal GQA across three K blocks",
+                config: LowpConfig {
+                    max_query_len: 96,
+                    max_key_len: 96,
+                    num_heads: 8,
+                    head_dim: 128,
+                    causal: true,
+                    ..base
+                },
+                metadata: SequenceMetadata::default(),
+                layout: LayoutMode::Dense,
+            },
+            true,
+        )?;
     }
     drop(backward);
     drop(forward);
@@ -400,6 +451,7 @@ fn check_case(
     stream: &Arc<CudaStream>,
     seed: &mut u32,
     case: Case<'_>,
+    check_both_modes: bool,
 ) -> Result<()> {
     let p = case.config;
     let dtype = p.dtype;
@@ -498,29 +550,39 @@ fn check_case(
         LowpDType::F16 => (0.0005, 0.006),
         LowpDType::BF16 => (0.003, 0.025),
     };
-    let mut max_errors = [0.0_f64; 3];
-    for (grad, (output, expected)) in actual.into_iter().zip(saved).enumerate() {
-        for (i, (bits, want)) in output.into_iter().zip(expected).enumerate() {
-            if let Some(want) = want {
-                let got = decode(bits, dtype);
-                let absolute = (want - got).abs();
-                ensure!(
-                    absolute <= atol + rtol * want.abs(),
-                    "{name}: gradient {grad} element {i}: expected {want}, got {got}",
-                );
-                max_errors[grad] = max_errors[grad].max(absolute);
-            } else {
-                ensure!(
-                    bits == SENTINEL,
-                    "{name}: gradient {grad} layout gap overwritten at {i}"
-                );
+    let check = |actual: [Vec<u16>; 3], deterministic: bool| -> Result<()> {
+        let mut max_errors = [0.0_f64; 3];
+        for (grad, (output, expected)) in actual.into_iter().zip(&saved).enumerate() {
+            for (i, (bits, &want)) in output.into_iter().zip(expected).enumerate() {
+                if let Some(want) = want {
+                    let got = decode(bits, dtype);
+                    let absolute = (want - got).abs();
+                    ensure!(
+                        absolute <= atol + rtol * want.abs(),
+                        "{name}: deterministic={deterministic}, gradient {grad} element {i}: expected {want}, got {got}",
+                    );
+                    max_errors[grad] = max_errors[grad].max(absolute);
+                } else {
+                    ensure!(
+                        bits == SENTINEL,
+                        "{name}: gradient {grad} layout gap overwritten at {i}"
+                    );
+                }
             }
         }
+        println!(
+            "{name}: dQ {:.3e}, dK {:.3e}, dV {:.3e}, deterministic={deterministic}",
+            max_errors[0], max_errors[1], max_errors[2]
+        );
+        Ok(())
+    };
+    check(actual, deterministic)?;
+    if check_both_modes {
+        check(
+            run(false).with_context(|| format!("{name}: nondeterministic backward"))?,
+            false,
+        )?;
     }
-    println!(
-        "{name}: dQ {:.3e}, dK {:.3e}, dV {:.3e}, deterministic={deterministic}",
-        max_errors[0], max_errors[1], max_errors[2]
-    );
     Ok(())
 }
 
@@ -528,14 +590,9 @@ fn benchmark(
     forward: &LowpFlashAttention,
     backward: &LowpFlashAttentionBackward,
     stream: &Arc<CudaStream>,
+    args: &Args,
 ) -> Result<()> {
-    const WARMUP: usize = 20;
-    const ITERATIONS: usize = 100;
-    const TRIALS: usize = 5;
-    const SEED: u32 = 2026;
     let ctx = stream.context();
-    let dtype = LowpDType::BF16;
-    let mut seed = SEED;
     println!(
         "{}",
         json!({
@@ -544,7 +601,6 @@ fn benchmark(
             "device": ctx.device_name()?,
             "capability": ctx.compute_capability()?,
             "sm_count": ctx.multiprocessor_count()?,
-            "dtype": "bf16",
             "seed": SEED,
             "input_distribution": "uniform lowp [-1,1)",
             "warmup": WARMUP,
@@ -552,10 +608,26 @@ fn benchmark(
             "trials": TRIALS,
             "timing": "CUDA events on the current stream",
             "preallocated": "Q/K/V/O/dO/LSE/dQ/dK/dV and reusable forward plan",
-            "step_allocations": "stream-ordered FP32 backward workspace",
+            "forward_boundary": "one forward call",
+            "backward_boundary": "one backward call with precomputed O/LSE",
+            "step_boundary": "one forward call followed by one backward call",
         })
     );
-    for (seq, kv_heads, dim, causal) in [(256, 8, 64, false), (512, 2, 128, true)] {
+    let mut reference_seed = SEED;
+    for (case, seq, kv_heads, dim, causal, dtype) in [
+        (BenchCase::D64Bf16, 256, 8, 64, false, LowpDType::BF16),
+        (
+            BenchCase::D128CausalBf16,
+            512,
+            2,
+            128,
+            true,
+            LowpDType::BF16,
+        ),
+        (BenchCase::D64Fp16, 256, 8, 64, false, LowpDType::F16),
+        (BenchCase::ShortBf16, 32, 2, 128, true, LowpDType::BF16),
+        (BenchCase::ShortFp16, 32, 2, 128, true, LowpDType::F16),
+    ] {
         let (batch, heads) = (2, 8);
         let config = LowpConfig {
             batch_size: batch,
@@ -574,8 +646,23 @@ fn benchmark(
         };
         let q_layout = Layout::new([batch, seq, heads, dim], 0);
         let kv_layout = Layout::new([batch, seq, kv_heads, dim], 0);
-        let [q, k, v, dout] = [q_layout, kv_layout, kv_layout, q_layout]
-            .map(|layout| DeviceBuffer::from_host(stream, &layout.sample(&mut seed, dtype)));
+        // Keep the initial two BF16 cases on the original benchmark's RNG stream.
+        let reference = matches!(case, BenchCase::D64Bf16 | BenchCase::D128CausalBf16);
+        let mut seed = if reference { reference_seed } else { SEED };
+        let selected = args.bench_case.is_none_or(|requested| requested == case);
+        if !selected && case != BenchCase::D64Bf16 {
+            continue;
+        }
+        let input_seed = seed;
+        let inputs = [q_layout, kv_layout, kv_layout, q_layout]
+            .map(|layout| layout.sample(&mut seed, dtype));
+        if case == BenchCase::D64Bf16 {
+            reference_seed = seed;
+        }
+        if !selected {
+            continue;
+        }
+        let [q, k, v, dout] = inputs.map(|input| DeviceBuffer::from_host(stream, &input));
         let [q, k, v, dout] = [q?, k?, v?, dout?];
         let plan = forward.prepare_with_schedule(
             stream,
@@ -597,40 +684,50 @@ fn benchmark(
         let [dq, dk, dv] = [q_layout, kv_layout, kv_layout]
             .map(|layout| DeviceBuffer::zeroed(stream, layout.span()));
         let [mut dq, mut dk, mut dv] = [dq?, dk?, dv?];
-        let mut step = || {
-            forward.forward(stream, &plan, &q, &k, &v, &mut out, &mut lse)?;
+        let run_forward = |out: &mut DeviceBuffer<u16>, lse: &mut DeviceBuffer<f32>| {
+            forward.forward(stream, &plan, &q, &k, &v, out, lse)
+        };
+        let mut run_backward = |out: &DeviceBuffer<u16>, lse: &DeviceBuffer<f32>| {
             backward.backward(
                 stream,
                 &plan,
-                [&q, &k, &v, &out, &dout],
-                &lse,
+                [&q, &k, &v, out, &dout],
+                lse,
                 [&mut dq, &mut dk, &mut dv],
                 false,
             )
         };
-        let start = ctx.new_event()?;
-        let end = ctx.new_event()?;
-        for _ in 0..WARMUP {
-            step()?;
-        }
-        stream.synchronize()?;
-        let mut samples = [0.0_f32; TRIALS];
-        for sample in &mut samples {
-            start.record(stream)?;
-            for _ in 0..ITERATIONS {
-                step()?;
-            }
-            end.record(stream)?;
-            end.synchronize()?;
-            *sample = start.elapsed_time(&end)? / ITERATIONS as f32;
-        }
-        let mut sorted = samples;
-        sorted.sort_unstable_by(f32::total_cmp);
-        let median_ms = f64::from(sorted[TRIALS / 2]);
-        println!(
-            "{}",
-            json!({
+        let stages: Vec<_> = args.bench_stage.map_or_else(
+            || vec![BenchStage::Forward, BenchStage::Backward, BenchStage::Step],
+            |stage| vec![stage],
+        );
+        for stage in stages {
+            let (name, stats) = match stage {
+                BenchStage::Forward => (
+                    "forward",
+                    measure(stream, batch * seq, || run_forward(&mut out, &mut lse))?,
+                ),
+                BenchStage::Backward => {
+                    run_forward(&mut out, &mut lse)?;
+                    (
+                        "backward",
+                        measure(stream, batch * seq, || run_backward(&out, &lse))?,
+                    )
+                }
+                BenchStage::Step => (
+                    "step",
+                    measure(stream, batch * seq, || {
+                        run_forward(&mut out, &mut lse)?;
+                        run_backward(&out, &lse)
+                    })?,
+                ),
+            };
+            let mut row = json!({
                 "mode": "train",
+                "case": case.to_possible_value().unwrap().get_name(),
+                "stage": name,
+                "dtype": dtype_name(dtype),
+                "input_seed": input_seed,
                 "batch": batch,
                 "query_len": seq,
                 "key_len": seq,
@@ -638,14 +735,16 @@ fn benchmark(
                 "kv_heads": kv_heads,
                 "head_dim": dim,
                 "causal": causal,
+                "deterministic": false,
                 "splits": 1,
                 "page_size": null,
                 "scheduler_reused": true,
-                "mean_ms_per_iteration_by_trial": samples,
-                "median_ms": median_ms,
-                "query_tokens_per_second": (batch * seq) as f64 * 1000.0 / median_ms,
-            })
-        );
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(stats.as_object().unwrap().clone());
+            println!("{row}");
+        }
     }
     Ok(())
 }

@@ -5,16 +5,24 @@ use cuda_host::cuda_module;
 #[cuda_module]
 pub mod kernels {
     use super::super::metadata::{ForwardProblem, Sequence};
+    use cuda_device::async_copy::{cp_async_ca_16, cp_async_commit_group, cp_async_wait_all};
     use cuda_device::convert::{cvt_bf16x2_f32, cvt_f16x2_f32, cvt_f32x2_bf16x2, cvt_f32x2_f16x2};
     use cuda_device::float::{ex2_approx_f32, fma_rn_f32, tanh_approx_f32};
-    use cuda_device::wmma::{mma_m16n8k16_f32_bf16, mma_m16n8k16_f32_f16};
-    use cuda_device::{kernel, launch_bounds, launch_contract, thread, warp};
+    use cuda_device::wmma::{
+        ldmatrix_x2, ldmatrix_x2_trans, ldmatrix_x4, ldmatrix_x4_trans, mma_m16n8k16_f32_bf16,
+        mma_m16n8k16_f32_f16,
+    };
+    use cuda_device::{SharedArray, kernel, launch_bounds, launch_contract, ptx_asm, thread, warp};
 
     const WARP: u32 = 32;
     const TILE: u32 = 16;
     const WARPS_PER_BLOCK: u32 = 4;
     const CHANNEL_SLAB: usize = 64;
     const CHANNEL_TILES: usize = CHANNEL_SLAB / 8;
+    const FUSED_DIM: usize = 128;
+    const FUSED_Q: usize = 16;
+    const FUSED_K: usize = 32;
+    const FUSED_SMEM: usize = 2 * (FUSED_K + FUSED_Q) * FUSED_DIM + 2 * FUSED_Q * FUSED_K;
 
     #[derive(Clone, Copy)]
     struct Rows {
@@ -583,6 +591,315 @@ pub mod kernels {
             store(
                 dv, &dv_accum, dv_layout, first_k, first_col, lane, p.head_dim, 1.0,
             );
+        }
+    }
+
+    #[inline(always)]
+    fn fused_index<const WIDTH: usize>(row: usize, col: usize) -> usize {
+        // Keep each 16-byte async-copy vector intact. The 128-wide Q/K/V/dO
+        // rows use all eight bank groups across an 8-row ldmatrix operation.
+        row * WIDTH + (col ^ ((row & ((WIDTH / 8 - 1) & 7)) * 8))
+    }
+
+    #[inline(always)]
+    unsafe fn fused_copy<const ROWS: usize>(
+        dst: *mut u16,
+        src: *const u16,
+        stride: usize,
+        tid: usize,
+    ) {
+        for step in 0..(ROWS / 8) {
+            thread::__unroll_config::<0>();
+            let row = tid / 16 + step * 8;
+            let col = (tid % 16) * 8;
+            unsafe {
+                cp_async_ca_16(
+                    dst.add(fused_index::<FUSED_DIM>(row, col)).cast(),
+                    src.add(row * stride + col).cast(),
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fused_dot<const BF16: bool>(
+        qa: *const u16,
+        kb: *const u16,
+        k_group: usize,
+        lane: usize,
+    ) -> [f32; 4] {
+        let mut acc = [0.0; 4];
+        for tile in 0..(FUSED_DIM / 16) {
+            thread::__unroll_config::<0>();
+            let col = tile * 16;
+            let a_idx = fused_index::<FUSED_DIM>(lane & 15, col + ((lane & 16) >> 1));
+            let b_idx = fused_index::<FUSED_DIM>(k_group + (lane & 7), col + (lane & 8));
+            unsafe {
+                acc = mma(
+                    acc,
+                    ldmatrix_x4(qa.add(a_idx).cast()),
+                    ldmatrix_x2(kb.add(b_idx).cast()),
+                    BF16,
+                );
+            }
+        }
+        acc
+    }
+
+    #[inline(always)]
+    unsafe fn fused_terms<const BF16: bool>(
+        probability: *mut u16,
+        grad_score: *mut u16,
+        scores: [f32; 4],
+        grad_prob: [f32; 4],
+        stats: *const [f32; 2],
+        scale: f32,
+        first_q: usize,
+        first_k: usize,
+        k_group: usize,
+        lane: usize,
+    ) {
+        let col = k_group + (lane % 4) * 2;
+        let full_tile = first_q >= first_k + k_group + 8;
+        for part in 0..2 {
+            thread::__unroll_config::<0>();
+            let row = lane / 4 + part * 8;
+            let [correction, lse_log2] = unsafe { *stats.add(row) };
+            let s = part * 2;
+            let q = first_q + row;
+            let k = first_k + col;
+            let (p0, ds0) = if full_tile || q >= k {
+                let score = scores[s] * scale;
+                let prob = ex2_approx_f32(score * core::f32::consts::LOG2_E - lse_log2);
+                (prob, prob * (grad_prob[s] - correction))
+            } else {
+                (0.0, 0.0)
+            };
+            let (p1, ds1) = if full_tile || q > k {
+                let score = scores[s + 1] * scale;
+                let prob = ex2_approx_f32(score * core::f32::consts::LOG2_E - lse_log2);
+                (prob, prob * (grad_prob[s + 1] - correction))
+            } else {
+                (0.0, 0.0)
+            };
+            let idx = fused_index::<FUSED_K>(row, col);
+            unsafe {
+                *probability.add(idx).cast() = narrow(p0, p1, BF16);
+                *grad_score.add(idx).cast() = narrow(ds0, ds1, BF16);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fused_add(ptr: *mut f32, value: f32) {
+        // All accesses during the fused launch are atomic. Stream-ordered
+        // zero-initialization and postprocessing bracket the launch. Use
+        // the native reduction because LLVM's floating-point RMW lowers
+        // to a CAS loop on this backend. Global red.add.f32 flushes FP32
+        // subnormals, as in the CUDA reference's global atomic add.
+        unsafe {
+            ptx_asm!(
+                "red.relaxed.gpu.global.add.f32 [%0], %1;",
+                in("l") ptr as u64,
+                in("f") value,
+                clobber("memory"),
+            );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn fused_main<const BF16: bool>(
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        dout: *const u16,
+        stats: *const [f32; 2],
+        dq: *mut f32,
+        dk: *mut f32,
+        dv: *mut f32,
+        smem: *mut u16,
+        scale: f32,
+        q_len: usize,
+        q_stride: usize,
+        kv_stride: usize,
+        dout_stride: usize,
+    ) {
+        let tid = thread::threadIdx_x() as usize;
+        let warp = tid / 32;
+        let lane = tid % 32;
+        let first_k = thread::blockIdx_x() as usize * FUSED_K;
+        let k_group = warp * 8;
+        let (sk, sv, sq, sdo, sp, sds) = unsafe {
+            let sk = smem;
+            let sv = sk.add(FUSED_K * FUSED_DIM);
+            let sq = sv.add(FUSED_K * FUSED_DIM);
+            let sdo = sq.add(FUSED_Q * FUSED_DIM);
+            let sp = sdo.add(FUSED_Q * FUSED_DIM);
+            let sds = sp.add(FUSED_Q * FUSED_K);
+            (sk, sv, sq, sdo, sp, sds)
+        };
+        // The K group stays stationary across all contributing Q tiles.
+        let mut dk_accum = [[0.0; 4]; FUSED_DIM / 16];
+        let mut dv_accum = [[0.0; 4]; FUSED_DIM / 16];
+        let mut first_q = first_k;
+        unsafe {
+            fused_copy::<FUSED_K>(sk, k.add(first_k * kv_stride), kv_stride, tid);
+            fused_copy::<FUSED_K>(sv, v.add(first_k * kv_stride), kv_stride, tid);
+            while first_q < q_len {
+                fused_copy::<FUSED_Q>(sq, q.add(first_q * q_stride), q_stride, tid);
+                fused_copy::<FUSED_Q>(sdo, dout.add(first_q * dout_stride), dout_stride, tid);
+                cp_async_commit_group();
+                cp_async_wait_all();
+                thread::sync_threads();
+
+                let score = fused_dot::<BF16>(sq, sk, k_group, lane);
+                let dp = fused_dot::<BF16>(sdo, sv, k_group, lane);
+                fused_terms::<BF16>(
+                    sp,
+                    sds,
+                    score,
+                    dp,
+                    stats.add(first_q),
+                    scale,
+                    first_q,
+                    first_k,
+                    k_group,
+                    lane,
+                );
+                thread::sync_threads();
+
+                // dK^T = Q^T dS and dV^T = dO^T P. Each warp keeps one
+                // 128-channel by 8-key slice live through the Q loop.
+                let stats_idx = fused_index::<FUSED_K>(lane & 15, k_group);
+                let prob = ldmatrix_x2_trans(sp.add(stats_idx).cast());
+                let ds = ldmatrix_x2_trans(sds.add(stats_idx).cast());
+                for part in 0..(FUSED_DIM / 16) {
+                    thread::__unroll_config::<0>();
+                    let row = (lane & 7) + ((lane & 16) >> 1);
+                    let col = part * 16 + (lane & 8);
+                    let index = fused_index::<FUSED_DIM>(row, col);
+                    let q = ldmatrix_x4_trans(sq.add(index).cast());
+                    let dout = ldmatrix_x4_trans(sdo.add(index).cast());
+                    dk_accum[part] = mma(dk_accum[part], q, ds, BF16);
+                    dv_accum[part] = mma(dv_accum[part], dout, prob, BF16);
+                }
+
+                // dQ = dS K. Divide the 128 output channels over four
+                // warps. Each dQ element is reduced once per 32-key CTA.
+                let ds0 = ldmatrix_x4(
+                    sds.add(fused_index::<FUSED_K>(lane & 15, (lane & 16) >> 1))
+                        .cast(),
+                );
+                let ds1 = ldmatrix_x4(
+                    sds.add(fused_index::<FUSED_K>(lane & 15, 16 + ((lane & 16) >> 1)))
+                        .cast(),
+                );
+                for part in 0..4 {
+                    thread::__unroll_config::<0>();
+                    let channel = warp * 32 + part * 8;
+                    let key0 = ldmatrix_x2_trans(
+                        sk.add(fused_index::<FUSED_DIM>(lane & 15, channel)).cast(),
+                    );
+                    let key1 = ldmatrix_x2_trans(
+                        sk.add(fused_index::<FUSED_DIM>(16 + (lane & 15), channel))
+                            .cast(),
+                    );
+                    let acc = mma(mma([0.0; 4], ds0, key0, BF16), ds1, key1, BF16);
+                    let i = (first_q + lane / 4) * q_stride + channel + (lane % 4) * 2;
+                    fused_add(dq.add(i), acc[0] * scale);
+                    fused_add(dq.add(i + 1), acc[1] * scale);
+                    fused_add(dq.add(i + 8 * q_stride), acc[2] * scale);
+                    fused_add(dq.add(i + 8 * q_stride + 1), acc[3] * scale);
+                }
+                // A later iteration may replace Q and dO only after all
+                // consumers finish. The same barrier protects P and dS.
+                thread::sync_threads();
+                first_q += FUSED_Q;
+            }
+            let key_row = first_k + k_group + (lane % 4) * 2;
+            for part in 0..(FUSED_DIM / 16) {
+                thread::__unroll_config::<0>();
+                let channel = part * 16 + lane / 4;
+                let i = key_row * kv_stride + channel;
+                let dk_acc = dk_accum[part];
+                let dv_acc = dv_accum[part];
+                fused_add(dk.add(i), dk_acc[0] * scale);
+                fused_add(dk.add(i + kv_stride), dk_acc[1] * scale);
+                fused_add(dk.add(i + 8), dk_acc[2] * scale);
+                fused_add(dk.add(i + kv_stride + 8), dk_acc[3] * scale);
+                fused_add(dv.add(i), dv_acc[0]);
+                fused_add(dv.add(i + kv_stride), dv_acc[1]);
+                fused_add(dv.add(i + 8), dv_acc[2]);
+                fused_add(dv.add(i + kv_stride + 8), dv_acc[3]);
+            }
+        }
+    }
+
+    /// Dense, equal-length D128 causal backward. One block owns a key tile
+    /// and one query head, sharing probability and score gradients across
+    /// the dQ, dK and dV MMAs.
+    ///
+    /// # Safety
+    /// Operands and zeroed FP32 gradient workspaces follow validated,
+    /// contiguous, unmasked-except-causal B/S/H/D layouts, with Q=K a
+    /// multiple of 32. Grid is (K/32, Hq, B). dO follows Q's dense strides.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(domain = 3, block = (128, 1, 1), min_compute_capability = (8, 0))]
+    pub unsafe fn backward_fused_d128(
+        query: *const u16,
+        key: *const u16,
+        value: *const u16,
+        dout: *const u16,
+        stats: *const [f32; 2],
+        dq: *mut f32,
+        dk: *mut f32,
+        dv: *mut f32,
+        problem: *const ForwardProblem,
+        sequences: *const Sequence,
+        dout_row_stride: u64,
+    ) {
+        static mut STAGE: SharedArray<u16, FUSED_SMEM, 16> = SharedArray::UNINIT;
+        let head = thread::blockIdx_y();
+        let batch = thread::blockIdx_z();
+        unsafe {
+            let p = &*problem;
+            let seq = &*sequences.add(batch as usize);
+            let kh = head / (p.num_heads / p.num_kv_heads);
+            let qi = p.q_offset(seq, batch, 0, head);
+            let ki = p.k_offset(seq, 0, kh);
+            let vi = p.v_offset(seq, 0, kh);
+            let si = p.lse_offset(seq, batch, 0, head);
+            let smem = SharedArray::as_raw_mut_ptr(&raw mut STAGE);
+            let q_len = seq.q_len as usize;
+            let q_stride = p.q_strides[1] as usize;
+            let kv_stride = p.k_strides[1] as usize;
+            let dout_stride = dout_row_stride as usize;
+            macro_rules! run {
+                ($bf16:literal) => {
+                    fused_main::<$bf16>(
+                        query.add(qi),
+                        key.add(ki),
+                        value.add(vi),
+                        dout.add(qi),
+                        stats.add(si),
+                        dq.add(qi),
+                        dk.add(ki),
+                        dv.add(vi),
+                        smem,
+                        p.scale,
+                        q_len,
+                        q_stride,
+                        kv_stride,
+                        dout_stride,
+                    )
+                };
+            }
+            if p.dtype != 0 {
+                run!(true);
+            } else {
+                run!(false);
+            }
         }
     }
 

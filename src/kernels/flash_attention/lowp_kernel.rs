@@ -6,7 +6,8 @@ use cuda_host::cuda_module;
 pub mod kernels {
     use super::super::metadata::{ForwardProblem, Sequence};
     use super::super::schedule::{
-        ForwardSchedule, KEY_MICROTILE, LOGICAL_QUERY_TILE, STAGE_QUERY, VECTOR_OUTPUT, WorkTile,
+        DECODE_BALANCED_SPLITS, ForwardSchedule, KEY_MICROTILE, LOGICAL_QUERY_TILE, STAGE_QUERY,
+        VECTOR_OUTPUT, WorkTile,
     };
     use cuda_device::async_copy::{cp_async_ca_16, cp_async_commit_group, cp_async_wait_all};
     use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
@@ -20,6 +21,7 @@ pub mod kernels {
 
     const KEY_TILE: u32 = KEY_MICROTILE;
     const WARP: u32 = 32;
+    const DECODE_COPY_THREADS: u32 = 64;
     const MMA_M: u32 = 16;
     const MMA_N: usize = 8;
     const MMA_K: usize = 16;
@@ -117,9 +119,8 @@ pub mod kernels {
         threads: usize,
     ) {
         let mut vector = tid;
-        const ROWS: usize = KEY_TILE as usize;
-        let sv = unsafe { sk.add(ROWS * WIDTH) };
-        while vector < ROWS * (WIDTH / COPY_ELEMENTS) {
+        let sv = unsafe { sk.add(KEY_TILE as usize * WIDTH) };
+        while vector < KEY_TILE as usize * (WIDTH / COPY_ELEMENTS) {
             let row = vector / (WIDTH / COPY_ELEMENTS);
             let col = (vector % (WIDTH / COPY_ELEMENTS)) * COPY_ELEMENTS;
             let idx = shared_index::<WIDTH>(row, col);
@@ -144,6 +145,111 @@ pub mod kernels {
             vector += threads;
         }
         unsafe { cp_async_commit_group() };
+    }
+
+    /// Two K16 microtiles share one copy wait and CTA barrier. Resolve the
+    /// first valid row once when the stage's active rows share a page.
+    #[inline(always)]
+    unsafe fn load_decode_kv(
+        sk: *mut u16,
+        key: *const u16,
+        value: *const u16,
+        p: &ForwardProblem,
+        seq: &Sequence,
+        kv_head: u32,
+        first: u32,
+        last: u32,
+        tid: usize,
+    ) {
+        const WIDTH: usize = 128;
+        const ROWS: usize = 2 * KEY_TILE as usize;
+        let active = (last - first).min(ROWS as u32);
+        let linear = p.page_size == 0
+            || (seq.k_start + first) % p.page_size <= p.page_size.saturating_sub(active)
+                && active <= p.page_size;
+        let (k_base, v_base) = if linear {
+            let (batch, token) = unsafe { p.kv_coords(seq, first) };
+            (
+                ForwardProblem::kv_offset(p.k_strides, batch, token, kv_head),
+                ForwardProblem::kv_offset(p.v_strides, batch, token, kv_head),
+            )
+        } else {
+            (0, 0)
+        };
+        let sv = unsafe { sk.add(ROWS * WIDTH) };
+        let vectors_per_row = WIDTH / COPY_ELEMENTS;
+        let row_stride = DECODE_COPY_THREADS as usize / vectors_per_row;
+        let mut row = tid / vectors_per_row;
+        let col = tid % vectors_per_row * COPY_ELEMENTS;
+        let aligned = linear
+            && (key as usize
+                | value as usize
+                | (k_base << 1)
+                | (v_base << 1)
+                | (((p.k_strides[1] | p.v_strides[1]) as usize) << 1))
+                & 15
+                == 0;
+        while row < ROWS {
+            let idx = shared_index::<WIDTH>(row, col);
+            unsafe {
+                let dk = sk.add(idx);
+                let dv = sv.add(idx);
+                if row < active as usize {
+                    let (k_offset, v_offset) = if linear {
+                        (
+                            k_base + row * p.k_strides[1] as usize,
+                            v_base + row * p.v_strides[1] as usize,
+                        )
+                    } else {
+                        let (batch, token) = p.kv_coords(seq, first + row as u32);
+                        (
+                            ForwardProblem::kv_offset(p.k_strides, batch, token, kv_head),
+                            ForwardProblem::kv_offset(p.v_strides, batch, token, kv_head),
+                        )
+                    };
+                    let k_src = key.add(k_offset + col);
+                    let v_src = value.add(v_offset + col);
+                    if aligned {
+                        cp_async_ca_16(dk.cast(), k_src.cast());
+                        cp_async_ca_16(dv.cast(), v_src.cast());
+                    } else {
+                        copy_vector(dk, k_src);
+                        copy_vector(dv, v_src);
+                    }
+                } else {
+                    *dk.cast::<U32x4>() = U32x4::splat(0);
+                    *dv.cast::<U32x4>() = U32x4::splat(0);
+                }
+            }
+            row += row_stride;
+            // Keep the per-group copy count at the K16 kernel's level.
+            if row == tid / vectors_per_row + KEY_TILE as usize {
+                unsafe { cp_async_commit_group() };
+            }
+        }
+        unsafe { cp_async_commit_group() };
+    }
+
+    #[inline(always)]
+    unsafe fn load_kv_stage<const WIDTH: usize, const WIDE_KV: bool>(
+        sk: *mut u16,
+        key: *const u16,
+        value: *const u16,
+        p: &ForwardProblem,
+        seq: &Sequence,
+        kv_head: u32,
+        first: u32,
+        last: u32,
+        tid: usize,
+        threads: usize,
+    ) {
+        unsafe {
+            if WIDE_KV {
+                load_decode_kv(sk, key, value, p, seq, kv_head, first, last, tid);
+            } else {
+                load_kv::<WIDTH>(sk, key, value, p, seq, kv_head, first, last, tid, threads);
+            }
+        }
     }
 
     #[inline(always)]
@@ -397,7 +503,7 @@ pub mod kernels {
     }
 
     #[inline(always)]
-    unsafe fn forward_tile<const WIDTH: usize, const GROUPS: usize>(
+    unsafe fn forward_tile<const WIDTH: usize, const GROUPS: usize, const WIDE_KV: bool>(
         query: *const u16,
         key: *const u16,
         value: *const u16,
@@ -417,7 +523,13 @@ pub mod kernels {
             splits,
         } = work;
         let tid = thread::threadIdx_x();
-        let threads = thread::blockDim_x();
+        let threads = if WIDE_KV { WARP } else { thread::blockDim_x() };
+        let copy_threads = if WIDE_KV {
+            DECODE_COPY_THREADS
+        } else {
+            threads
+        };
+        let compute = !WIDE_KV || tid < WARP;
         let lane = tid % WARP;
         let q_per_kv = p.num_heads / p.num_kv_heads;
         let packed = p.pack_gqa != 0;
@@ -487,31 +599,42 @@ pub mod kernels {
                 .row_bounds(seq, q_hi.min(seq.q_len - 1))
                 .1
                 .div_ceil(logical_n);
-            let per_split = block_hi.saturating_sub(block_lo).div_ceil(splits);
-            let split_lo = block_lo + split * per_split;
-            if split_lo >= block_hi {
+            let blocks = block_hi.saturating_sub(block_lo);
+            let balanced =
+                WIDE_KV && unsafe { (*schedule).geometry_flags } & DECODE_BALANCED_SPLITS != 0;
+            let (split_lo, split_hi) = if balanced {
+                let chunk = blocks / splits;
+                let tail = blocks % splits;
+                let lo = block_lo + split * chunk + split.min(tail);
+                (lo, lo + chunk + u32::from(split < tail))
+            } else {
+                let chunk = blocks.div_ceil(splits);
+                let lo = block_lo + split * chunk;
+                (lo, (lo + chunk).min(block_hi))
+            };
+            if split_lo >= split_hi {
                 key_end = key_start;
             } else {
-                let split_hi = (split_lo + per_split).min(block_hi);
                 key_start = key_start.max(split_lo * logical_n);
                 key_end = key_end.min(split_hi * logical_n);
             }
         }
-        let (stages, flags) = if schedule.is_null() {
+        let (stages, flags) = if WIDE_KV || schedule.is_null() {
             (2, 0)
         } else {
             unsafe { ((*schedule).stages, (*schedule).geometry_flags) }
         };
         let use_shared_q = flags & STAGE_QUERY != 0;
         let vector_output = flags & VECTOR_OUTPUT != 0 && !split_output;
-        let tile_elements = KEY_TILE as usize * WIDTH;
+        let stage_rows = if WIDE_KV { 2 * KEY_TILE } else { KEY_TILE };
+        let tile_elements = stage_rows as usize * WIDTH;
         let shared_q = if use_shared_q {
             unsafe { smem.add(stages as usize * 2 * tile_elements) }
         } else {
             core::ptr::null_mut()
         };
         let mut q = [[0_u32; 4]; GROUPS];
-        if key_start < key_end {
+        if key_start < key_end && compute {
             if use_shared_q {
                 unsafe {
                     stage_query_tile::<WIDTH>(
@@ -545,6 +668,7 @@ pub mod kernels {
         }
 
         let mut stage = 0;
+        let mut stage_row = 0;
         let mut first = key_start;
         let mut maxima = [f32::NEG_INFINITY; 2];
         let mut sums = [0.0_f32; 2];
@@ -552,7 +676,7 @@ pub mod kernels {
 
         if first < key_end {
             unsafe {
-                load_kv::<WIDTH>(
+                load_kv_stage::<WIDTH, WIDE_KV>(
                     smem,
                     key,
                     value,
@@ -562,7 +686,7 @@ pub mod kernels {
                     first,
                     key_end,
                     tid as usize,
-                    threads as usize,
+                    copy_threads as usize,
                 );
                 cp_async_wait_all();
             }
@@ -576,10 +700,10 @@ pub mod kernels {
             // before it becomes the next iteration's prefetch destination.
             let (sk, sv) = unsafe {
                 let sk = smem.add(stage * 2 * tile_elements);
-                let next = first + KEY_TILE;
-                if stages == 2 && next < key_end {
+                let next = first + stage_rows;
+                if (!WIDE_KV || stage_row == 0) && stages == 2 && next < key_end {
                     let nk = smem.add(alternate * 2 * tile_elements);
-                    load_kv::<WIDTH>(
+                    load_kv_stage::<WIDTH, WIDE_KV>(
                         nk,
                         key,
                         value,
@@ -589,92 +713,108 @@ pub mod kernels {
                         next,
                         key_end,
                         tid as usize,
-                        threads as usize,
+                        copy_threads as usize,
                     );
                 }
-                (sk, sk.add(tile_elements))
+                let row_offset = if WIDE_KV {
+                    stage_row as usize * WIDTH
+                } else {
+                    0
+                };
+                (sk.add(row_offset), sk.add(tile_elements + row_offset))
             };
 
-            let mut scores_left = [0.0_f32; 4];
-            let mut scores_right = [0.0_f32; 4];
-            for group in 0..GROUPS {
-                thread::__unroll_config::<0>();
-                let col = group * MMA_K + pair;
-                let kl = unsafe { key_fragment::<WIDTH>(sk, row, col) };
-                let kr = unsafe { key_fragment::<WIDTH>(sk, row + 8, col) };
-                let q_frag = if use_shared_q {
-                    unsafe {
-                        [
-                            *shared_q
-                                .add(shared_index::<WIDTH>(top_shared_row, col))
-                                .cast(),
-                            *shared_q
-                                .add(shared_index::<WIDTH>(bottom_shared_row, col))
-                                .cast(),
-                            *shared_q
-                                .add(shared_index::<WIDTH>(top_shared_row, col + 8))
-                                .cast(),
-                            *shared_q
-                                .add(shared_index::<WIDTH>(bottom_shared_row, col + 8))
-                                .cast(),
-                        ]
-                    }
-                } else {
-                    q[group]
-                };
-                scores_left = mma(scores_left, q_frag, kl, bf16);
-                scores_right = mma(scores_right, q_frag, kr, bf16);
-            }
-
-            let k = first + pair as u32;
-            let (p0, p2, m0, sum0, old0) = row_probabilities(
-                [
-                    score(scores_left[0], p, k, top_bounds),
-                    score(scores_left[1], p, k + 1, top_bounds),
-                    score(scores_right[0], p, k + 8, top_bounds),
-                    score(scores_right[1], p, k + 9, top_bounds),
-                ],
-                maxima[0],
-                sums[0],
-                bf16,
-            );
-            let (p1, p3, m1, sum1, old1) = row_probabilities(
-                [
-                    score(scores_left[2], p, k, bottom_bounds),
-                    score(scores_left[3], p, k + 1, bottom_bounds),
-                    score(scores_right[2], p, k + 8, bottom_bounds),
-                    score(scores_right[3], p, k + 9, bottom_bounds),
-                ],
-                maxima[1],
-                sums[1],
-                bf16,
-            );
-            maxima = [m0, m1];
-            sums = [sum0, sum1];
-
-            let probabilities = [p0, p1, p2, p3];
-            for group in 0..GROUPS {
-                thread::__unroll_config::<0>();
-                for half in 0..2 {
+            // Warp 1 joins both async waits and every CTA barrier while
+            // warp 0 alone reads the loaded stages and updates its MMA state.
+            if compute {
+                let mut scores_left = [0.0_f32; 4];
+                let mut scores_right = [0.0_f32; 4];
+                for group in 0..GROUPS {
                     thread::__unroll_config::<0>();
-                    let col = group * MMA_K + half * MMA_N + row;
-                    let v = unsafe { value_fragment::<WIDTH>(sv, pair, col) };
-                    let old = output_fragments[group][half];
-                    output_fragments[group][half] = mma(
-                        [old[0] * old0, old[1] * old0, old[2] * old1, old[3] * old1],
-                        probabilities,
-                        v,
-                        bf16,
-                    );
+                    let col = group * MMA_K + pair;
+                    let kl = unsafe { key_fragment::<WIDTH>(sk, row, col) };
+                    let kr = unsafe { key_fragment::<WIDTH>(sk, row + 8, col) };
+                    let q_frag = if use_shared_q {
+                        unsafe {
+                            [
+                                *shared_q
+                                    .add(shared_index::<WIDTH>(top_shared_row, col))
+                                    .cast(),
+                                *shared_q
+                                    .add(shared_index::<WIDTH>(bottom_shared_row, col))
+                                    .cast(),
+                                *shared_q
+                                    .add(shared_index::<WIDTH>(top_shared_row, col + 8))
+                                    .cast(),
+                                *shared_q
+                                    .add(shared_index::<WIDTH>(bottom_shared_row, col + 8))
+                                    .cast(),
+                            ]
+                        }
+                    } else {
+                        q[group]
+                    };
+                    scores_left = mma(scores_left, q_frag, kl, bf16);
+                    scores_right = mma(scores_right, q_frag, kr, bf16);
+                }
+
+                let k = first + pair as u32;
+                let (p0, p2, m0, sum0, old0) = row_probabilities(
+                    [
+                        score(scores_left[0], p, k, top_bounds),
+                        score(scores_left[1], p, k + 1, top_bounds),
+                        score(scores_right[0], p, k + 8, top_bounds),
+                        score(scores_right[1], p, k + 9, top_bounds),
+                    ],
+                    maxima[0],
+                    sums[0],
+                    bf16,
+                );
+                let (p1, p3, m1, sum1, old1) = row_probabilities(
+                    [
+                        score(scores_left[2], p, k, bottom_bounds),
+                        score(scores_left[3], p, k + 1, bottom_bounds),
+                        score(scores_right[2], p, k + 8, bottom_bounds),
+                        score(scores_right[3], p, k + 9, bottom_bounds),
+                    ],
+                    maxima[1],
+                    sums[1],
+                    bf16,
+                );
+                maxima = [m0, m1];
+                sums = [sum0, sum1];
+
+                let probabilities = [p0, p1, p2, p3];
+                for group in 0..GROUPS {
+                    thread::__unroll_config::<0>();
+                    for half in 0..2 {
+                        thread::__unroll_config::<0>();
+                        let col = group * MMA_K + half * MMA_N + row;
+                        let v = unsafe { value_fragment::<WIDTH>(sv, pair, col) };
+                        let old = output_fragments[group][half];
+                        output_fragments[group][half] = mma(
+                            [old[0] * old0, old[1] * old0, old[2] * old1, old[3] * old1],
+                            probabilities,
+                            v,
+                            bf16,
+                        );
+                    }
                 }
             }
 
             first += KEY_TILE;
+            if WIDE_KV {
+                stage_row += KEY_TILE;
+                if stage_row < stage_rows {
+                    continue;
+                }
+                stage_row = 0;
+            }
             if first < key_end {
                 if stages == 1 {
                     thread::sync_threads();
                     unsafe {
-                        load_kv::<WIDTH>(
+                        load_kv_stage::<WIDTH, WIDE_KV>(
                             smem,
                             key,
                             value,
@@ -696,6 +836,9 @@ pub mod kernels {
             }
         }
 
+        if !compute {
+            return;
+        }
         let inv0 = if sums[0] == 0.0 { 0.0 } else { sums[0].recip() };
         let inv1 = if sums[1] == 0.0 { 0.0 } else { sums[1].recip() };
         let (lse, lse_base) = if split_output {
@@ -814,46 +957,27 @@ pub mod kernels {
         unsafe {
             let seq = &*sequences.add(work.batch as usize);
             match p.head_dim {
-                1..=64 => forward_tile::<64, 4>(
+                1..=64 => forward_tile::<64, 4, false>(
                     query, key, value, output, lse, p, seq, work, schedule, smem,
                 ),
-                65..=96 => forward_tile::<96, 6>(
+                65..=96 => forward_tile::<96, 6, false>(
                     query, key, value, output, lse, p, seq, work, schedule, smem,
                 ),
-                97..=128 => forward_tile::<128, 8>(
+                97..=128 => forward_tile::<128, 8, false>(
                     query, key, value, output, lse, p, seq, work, schedule, smem,
                 ),
-                129..=192 => forward_tile::<192, 12>(
+                129..=192 => forward_tile::<192, 12, false>(
                     query, key, value, output, lse, p, seq, work, schedule, smem,
                 ),
-                _ => forward_tile::<256, 16>(
+                _ => forward_tile::<256, 16, false>(
                     query, key, value, output, lse, p, seq, work, schedule, smem,
                 ),
             }
         }
     }
 
-    /// Launch either one work tile per CTA or a persistent SM8x grid. In
-    /// single-tile mode, x traverses split indices inside each query tile.
-    /// Packing uses one head group per KV head, with query_extent measured
-    /// in query-row × heads-per-group.
-    ///
-    /// # Safety
-    ///
-    /// The tensors, metadata and launch configuration must satisfy the
-    /// forward host API's shape, stride, ownership and lifetime contracts.
-    /// Launch one of the plan's warp-aligned block shapes, with its shared
-    /// byte count covering the selected Q/K/V and output stages. The
-    /// largest allocation is 36 KiB for staged D192 Q with one K/V stage.
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(
-        domain = 3,
-        dynamic_shared_range = (4096, 36864),
-        dynamic_shared_alignment = 16,
-        min_compute_capability = (8, 0),
-    )]
-    pub unsafe fn flash_attention_lowp(
+    #[inline(always)]
+    unsafe fn forward_grid<const WIDE_KV: bool>(
         query: *const u16,
         key: *const u16,
         value: *const u16,
@@ -862,12 +986,11 @@ pub mod kernels {
         problem: *const ForwardProblem,
         sequences: *const Sequence,
         schedule: *const ForwardSchedule,
+        work_slot: *mut WorkTile,
+        smem: *mut u16,
     ) {
-        static mut WORK: SharedArray<WorkTile, 1> = SharedArray::UNINIT;
-        let smem = DynamicSharedArray::<u16>::get();
         let p = unsafe { &*problem };
         let persistent = !schedule.is_null() && unsafe { (*schedule).semaphore != 0 };
-        let work_slot = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WORK) };
         loop {
             let work = if persistent {
                 let s = unsafe { &*schedule };
@@ -911,14 +1034,96 @@ pub mod kernels {
                 }
             };
             unsafe {
-                dispatch(
-                    query, key, value, output, lse, p, sequences, work, schedule, smem,
-                )
+                if WIDE_KV {
+                    let seq = &*sequences.add(work.batch as usize);
+                    forward_tile::<128, 8, true>(
+                        query, key, value, output, lse, p, seq, work, schedule, smem,
+                    );
+                } else {
+                    dispatch(
+                        query, key, value, output, lse, p, sequences, work, schedule, smem,
+                    );
+                }
             };
             if !persistent {
                 return;
             }
             thread::sync_threads();
+        }
+    }
+
+    /// Launch either one work tile per CTA or a persistent SM8x grid. In
+    /// single-tile mode, x traverses split indices inside each query tile.
+    /// Packing uses one head group per KV head, with query_extent measured
+    /// in query-row × heads-per-group.
+    ///
+    /// # Safety
+    ///
+    /// The tensors, metadata and launch configuration must satisfy the
+    /// forward host API's shape, stride, ownership and lifetime contracts.
+    /// Launch one of the plan's warp-aligned block shapes, with its shared
+    /// byte count covering the selected Q/K/V and output stages. The
+    /// largest allocation is 36 KiB for staged D192 Q with one K/V stage.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(
+        domain = 3,
+        dynamic_shared_range = (4096, 36864),
+        dynamic_shared_alignment = 16,
+        min_compute_capability = (8, 0),
+    )]
+    pub unsafe fn flash_attention_lowp(
+        query: *const u16,
+        key: *const u16,
+        value: *const u16,
+        output: *mut u16,
+        lse: *mut f32,
+        problem: *const ForwardProblem,
+        sequences: *const Sequence,
+        schedule: *const ForwardSchedule,
+    ) {
+        static mut WORK: SharedArray<WorkTile, 1> = SharedArray::UNINIT;
+        let work_slot = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WORK) };
+        let smem = DynamicSharedArray::<u16>::get();
+        unsafe {
+            forward_grid::<false>(
+                query, key, value, output, lse, problem, sequences, schedule, work_slot, smem,
+            );
+        }
+    }
+
+    /// Run D128 decode with one MMA warp and two warps staging K32 K/V.
+    ///
+    /// # Safety
+    ///
+    /// The forward host API's contracts apply. The plan must select the
+    /// D128 wide decode geometry, including its 32 KiB shared allocation.
+    #[kernel]
+    #[launch_bounds(64)]
+    #[launch_contract(
+        domain = 3,
+        block = (64, 1, 1),
+        dynamic_shared = 32768,
+        dynamic_shared_alignment = 16,
+        min_compute_capability = (8, 0),
+    )]
+    pub unsafe fn flash_attention_decode_d128(
+        query: *const u16,
+        key: *const u16,
+        value: *const u16,
+        output: *mut u16,
+        lse: *mut f32,
+        problem: *const ForwardProblem,
+        sequences: *const Sequence,
+        schedule: *const ForwardSchedule,
+    ) {
+        static mut WORK: SharedArray<WorkTile, 1> = SharedArray::UNINIT;
+        let work_slot = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WORK) };
+        let smem = DynamicSharedArray::<u16>::get();
+        unsafe {
+            forward_grid::<true>(
+                query, key, value, output, lse, problem, sequences, schedule, work_slot, smem,
+            );
         }
     }
 }

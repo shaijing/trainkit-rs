@@ -15,6 +15,8 @@ pub(crate) const LOGICAL_QUERY_TILE: u32 = 128;
 pub(crate) const KEY_MICROTILE: u32 = 16;
 pub(crate) const STAGE_QUERY: u32 = 1;
 pub(crate) const VECTOR_OUTPUT: u32 = 2;
+pub(crate) const DECODE_WIDE_KV: u32 = 4;
+pub(crate) const DECODE_BALANCED_SPLITS: u32 = 8;
 pub(crate) const MAX_SPLITS: u32 = 256;
 const MAX_AUTO_SPLITS: u32 = 128;
 const VARLEN_BATCHES_PER_PREPARE_CTA: usize = 992;
@@ -193,6 +195,10 @@ impl SchedulerMetadata {
         self.geometry.block_threads
     }
 
+    pub(super) fn uses_wide_decode(&self) -> bool {
+        self.geometry.flags & DECODE_WIDE_KV != 0
+    }
+
     pub(crate) fn shared_bytes(&self) -> u32 {
         self.geometry.shared_bytes
     }
@@ -352,6 +358,7 @@ fn forward_geometry(
     query_groups: u32,
     varlen_split: bool,
     append_kv: bool,
+    sm89: bool,
 ) -> ForwardGeometry {
     let bucket = match problem.head_dim {
         1..=64 => 64,
@@ -377,7 +384,8 @@ fn forward_geometry(
     } else {
         256
     };
-    // Sixteen MMA rows per warp.
+    // The second warp of wide D128 decode cooperates on K/V copies;
+    // query tile sizes are derived from the number of MMA warps.
     let query_tile = block_threads / 2;
     let stages = if problem.max_seqlen_k <= KEY_MICROTILE || (stage_query && bucket >= 192) {
         1
@@ -385,16 +393,23 @@ fn forward_geometry(
         2
     };
     let vector_output = !short_decode && bucket <= 128;
-    let kv_bytes = stages * 2 * KEY_MICROTILE * bucket * 2;
+    let wide_kv = sm89 && short_decode && problem.head_dim == 128 && problem.max_seqlen_k > 128;
+    let physical_key_tile = if wide_kv {
+        2 * KEY_MICROTILE
+    } else {
+        KEY_MICROTILE
+    };
+    let kv_bytes = stages * 2 * physical_key_tile * bucket * 2;
     let tile_bytes = query_tile * bucket * 2;
     let query_bytes = if stage_query { tile_bytes } else { 0 };
     let output_bytes = if vector_output { tile_bytes } else { 0 };
     ForwardGeometry {
-        block_threads,
+        block_threads: if wide_kv { 64 } else { block_threads },
         query_tile,
         stages,
         flags: (if stage_query { STAGE_QUERY } else { 0 })
-            | (if vector_output { VECTOR_OUTPUT } else { 0 }),
+            | (if vector_output { VECTOR_OUTPUT } else { 0 })
+            | (if wide_kv { DECODE_WIDE_KV } else { 0 }),
         shared_bytes: (kv_bytes + query_bytes).max(output_bytes),
     }
 }
@@ -492,7 +507,29 @@ pub(crate) fn prepare(
     };
     let heads = problem.num_heads / group;
     let logical_n = logical_key_tile(problem, varlen && splits > 1, append_kv);
-    let geometry = forward_geometry(problem, group, varlen && splits > 1, append_kv);
+    let mut geometry = forward_geometry(
+        problem,
+        group,
+        varlen && splits > 1,
+        append_kv,
+        stream.context().compute_capability()? == (8, 9),
+    );
+    let local = local_mask(problem);
+    // Q1 decode has few independent head groups. Keep the auto split
+    // budget available to long sequences and divide their K blocks evenly.
+    let balance_splits = geometry.flags & DECODE_WIDE_KV != 0
+        && varlen
+        && requested == 0
+        && splits > 1
+        && !append_kv
+        && !local
+        && problem.max_seqlen_q == 1
+        && problem.max_seqlen_k >= 4096
+        && u64::from(heads) * u64::from(problem.batch_size) <= u64::from(sms)
+        && sequences.len() <= VARLEN_BATCHES_PER_PREPARE_CTA;
+    if balance_splits {
+        geometry.flags |= DECODE_BALANCED_SPLITS;
+    }
     let query_blocks =
         |q: u32, tile: u32| (u64::from(q) * u64::from(group)).div_ceil(u64::from(tile));
     let total_blocks = sequences
@@ -501,7 +538,6 @@ pub(crate) fn prepare(
         .fold(0, u64::saturating_add);
     let target_blocks_per_sm =
         ((total_blocks as f32 * 1.1 * heads as f32 / sms as f32).ceil() as u64).max(1);
-    let local = local_mask(problem);
     let swizzle_heads = problem.causal != 0 || local;
     let persistent = !empty_kv && ((!varlen && problem.causal != 0) || (varlen && splits > 1));
     let (mut order, split_counts): (Vec<_>, Vec<_>) = sequences
@@ -509,7 +545,9 @@ pub(crate) fn prepare(
         .enumerate()
         .map(|(batch, seq)| {
             let key_blocks = seq.k_len.div_ceil(logical_n);
-            let split_count = if varlen {
+            let split_count = if balance_splits {
+                key_blocks.clamp(1, splits)
+            } else if varlen {
                 if sequences.len() > VARLEN_BATCHES_PER_PREPARE_CTA {
                     1
                 } else {
