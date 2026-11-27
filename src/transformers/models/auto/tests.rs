@@ -514,3 +514,330 @@ fn tokenizer_metadata_prioritizes_explicit_classes_and_reuses_family_aliases() -
     assert!(format!("{error:#}").contains("GPT2Tokenizer requires vocab.json, merges.txt"));
     Ok(())
 }
+
+#[test]
+fn auto_generation_reuses_kv_cache_and_matches_full_logits() -> Result<()> {
+    use crate::transformers::generation::GenerationOptions;
+    let store = nn::VarStore::new(Device::Cpu);
+    let config = AutoConfig::new(gpt2())?;
+    let model = AutoModelForCausalLm::from_config(&store.root(), &config)?;
+    let ids = Tensor::f_from_slice(&[1i64, 2, 3, 4])?.f_reshape([1, 4])?;
+    let mask = Tensor::f_from_slice(&[0i64, 1, 1, 1])?.f_reshape([1, 4])?;
+    let full = model
+        .forward_with_options(
+            &ids,
+            CausalLmInputs {
+                attention_mask: Some(&mask),
+                ..Default::default()
+            },
+            false,
+        )?
+        .logits;
+    let prompt = ids.f_narrow(1, 0, 2)?;
+    let first = model.forward_cached(
+        &prompt,
+        ModelInputs {
+            attention_mask: Some(&mask.f_narrow(1, 0, 2)?),
+            ..Default::default()
+        },
+        None,
+    )?;
+    assert_eq!(first.cache.sequence_length()?, 2);
+    let tail = ids.f_narrow(1, 2, 2)?;
+    let second = model.forward_cached(
+        &tail,
+        ModelInputs {
+            attention_mask: Some(&mask),
+            ..Default::default()
+        },
+        Some(&first.cache),
+    )?;
+    assert_eq!(second.cache.sequence_length()?, 4);
+    assert!(
+        second
+            .logits
+            .f_allclose(&full.f_narrow(1, 2, 2)?, 1e-6, 1e-6, false)?
+    );
+
+    let generated = model.generate(
+        &prompt,
+        None,
+        GenerationOptions {
+            max_new_tokens: 3,
+            ..Default::default()
+        },
+    )?;
+    let mut expected = prompt.shallow_clone();
+    for _ in 0..3 {
+        let logits = model.forward_t(&expected, false)?;
+        let next = logits.f_select(1, -1)?.f_argmax(-1, true)?;
+        expected = Tensor::f_cat(&[expected, next], 1)?;
+    }
+    assert!(generated.f_equal(&expected)?);
+    let eos = expected.f_int64_value(&[0, 2])?;
+    let stopped = model.generate(
+        &prompt,
+        None,
+        GenerationOptions {
+            eos_token_id: Some(eos),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(stopped.size(), [1, 3]);
+    let sampled = model.generate(
+        &prompt,
+        None,
+        GenerationOptions {
+            max_new_tokens: 3,
+            temperature: Some(1.0),
+            top_k: Some(1),
+            ..Default::default()
+        },
+    )?;
+    assert!(sampled.f_equal(&expected)?);
+    Ok(())
+}
+
+#[test]
+fn auto_qa_and_token_classification_load_named_tasks() -> Result<()> {
+    let config = AutoConfig::new(BertConfig {
+        vocab_size: 19,
+        hidden_size: 8,
+        num_hidden_layers: 1,
+        num_attention_heads: 2,
+        intermediate_size: 12,
+        max_position_embeddings: 8,
+        attention_probs_dropout_prob: 0.0,
+        hidden_dropout_prob: 0.0,
+        ..Default::default()
+    })?;
+    let ids = Tensor::f_from_slice(&[1i64, 2, 3])?.f_reshape([1, 3])?;
+    let temp = tempfile::tempdir()?;
+    let vars = nn::VarStore::new(Device::Cpu);
+    let qa = AutoModelForQuestionAnswering::from_config(&vars.root(), &config)?;
+    let (start, end) = qa.forward_t(&ids, false)?;
+    assert_eq!(start.size(), [1, 3]);
+    let answer = Tensor::f_from_slice(&[1i64])?;
+    qa.forward_with_options(
+        &ids,
+        QuestionAnsweringInputs {
+            start_positions: Some(&answer),
+            end_positions: Some(&answer),
+            ..Default::default()
+        },
+        true,
+    )?
+    .loss
+    .unwrap()
+    .f_backward()?;
+    assert!(vars.variables()["qa_outputs.weight"].grad().defined());
+    qa.save_pretrained(temp.path(), &vars)?;
+    let (_, loaded) = AutoModelForQuestionAnswering::from_pretrained(temp.path(), Device::Cpu)?;
+    let (loaded_start, loaded_end) = loaded.forward_t(&ids, false)?;
+    assert!(loaded_start.f_equal(&start)? && loaded_end.f_equal(&end)?);
+
+    let vars = nn::VarStore::new(Device::Cpu);
+    let model = AutoModelForTokenClassification::from_config(&vars.root(), &config)?;
+    let labels = Tensor::f_from_slice(&[1i64, 0, -100])?.f_reshape([1, 3])?;
+    let output = model.forward_with_options(
+        &ids,
+        TokenClassificationInputs {
+            labels: Some(&labels),
+            ..Default::default()
+        },
+        true,
+    )?;
+    assert_eq!(output.logits.size(), [1, 3, 2]);
+    output.loss.unwrap().f_backward()?;
+    assert!(vars.variables()["classifier.weight"].grad().defined());
+    model.save_pretrained(temp.path(), &vars)?;
+    let (_, loaded) = AutoModelForTokenClassification::from_pretrained(temp.path(), Device::Cpu)?;
+    assert!(loaded.forward_t(&ids, false)?.f_equal(&output.logits)?);
+    Ok(())
+}
+
+#[test]
+fn auto_resolves_cached_revision_and_selects_registered_architecture_and_dtype() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("models--owner--tiny");
+    let commit = "d".repeat(40);
+    let root = repo.join("snapshots").join(&commit).join("encoder");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(repo.join("refs"))?;
+    fs::write(repo.join("refs/main"), &commit)?;
+    let mut registry = AutoRegistry::empty();
+    registry.register_config::<TinyConfig>()?;
+    registry.register_model::<TinyConfig, TinyModel>(TinyModel::new, None)?;
+    registry.register_model_architecture::<TinyConfig, TinyModel>(
+        Some("DoubleTiny"),
+        |path, mut config| {
+            config.multiplier *= 2.0;
+            TinyModel::new(path, config)
+        },
+        None,
+        &[],
+    )?;
+    let config = registry.config_from_json(json!({
+        "model_type": "test_tiny", "multiplier": 2.0, "architectures": ["unknown", "DoubleTiny"],
+    }))?;
+    let mut vars = nn::VarStore::new(Device::Cpu);
+    vars.set_kind(Kind::Double);
+    let model = registry.build_model(&vars.root(), &config)?;
+    let ids = Tensor::f_from_slice(&[2.0f64])?;
+    assert_eq!(model.forward_t(&ids, false)?.f_double_value(&[0])?, 8.0);
+    // Write weights directly so dtype auto-loading must read the header.
+    fs::write(
+        root.join("config.json"),
+        serde_json::to_vec(config.as_json())?,
+    )?;
+    Tensor::write_safetensors(
+        &vars.variables().into_iter().collect::<Vec<_>>(),
+        root.join("model.safetensors"),
+    )?;
+    let mut hub = HubSnapshot::new("owner/tiny");
+    hub.subfolder = "encoder".into();
+    hub.cache_dir = Some(temp.path().into());
+    hub.offline = true;
+    let source = ModelSource::Hub(hub.clone());
+    let snapshot = source.resolve(SnapshotAssets::Model)?;
+    assert_eq!(snapshot.commit.as_deref(), Some(commit.as_str()));
+    let mut options = AutoLoadOptions::new(Device::Cpu);
+    options.auto_dtype = true;
+    let (loaded, restored) = registry.load_model_with_options(&snapshot.directory, options)?;
+    assert_eq!(loaded.variables()["weight"].kind(), Kind::Double);
+    assert_eq!(restored.forward_t(&ids, false)?.f_double_value(&[0])?, 8.0);
+    hub.revision = "unknown".into();
+    assert!(
+        ModelSource::Hub(hub)
+            .resolve(SnapshotAssets::Model)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local fixture from python/tests/tinybert_reference.py"]
+fn tinybert_initializes_new_classifier_and_exports_to_python() -> Result<()> {
+    let folder = std::env::var_os("TRAINKIT_TINYBERT_SNAPSHOT")
+        .map(std::path::PathBuf::from)
+        .context("set TRAINKIT_TINYBERT_SNAPSHOT to the fixture directory")?;
+    let source = ModelSource::Local(folder.clone());
+    let snapshot = source.resolve(SnapshotAssets::All)?;
+    let mut options = AutoLoadOptions::new(Device::Cpu);
+    options.auto_dtype = true;
+    options
+        .config_overrides
+        .insert("num_labels".into(), json!(3));
+    let strict =
+        AutoModelForSequenceClassification::from_source(&source, options.clone()).unwrap_err();
+    let error = strict.downcast_ref::<CheckpointLoadError>().unwrap();
+    assert_eq!(
+        error.info.missing_keys,
+        ["classifier.bias", "classifier.weight"]
+    );
+    options.loading_policy = LoadingPolicy::InitializeTaskHead;
+    let (vars, model) = AutoModelForSequenceClassification::from_source(&source, options.clone())?;
+    let info = model.loading_info().unwrap();
+    assert_eq!(
+        info.initialized_keys,
+        ["classifier.bias", "classifier.weight"]
+    );
+    assert!(info.aliases.is_empty());
+    assert!(info.mismatched_keys.is_empty());
+    let (backbone, _) = AutoModel::from_pretrained(&snapshot.directory, Device::Cpu)?;
+    let params = vars.variables();
+    assert_eq!(info.loaded_keys.len(), 71);
+    for (name, tensor) in backbone.variables() {
+        assert!(tensor.f_equal(&params[&format!("bert.{name}")])?);
+    }
+    let tokenizer = AutoTokenizer::from_source(&source)?;
+    let encoded =
+        tokenizer.encode_tensors(&[("Hello world!", None)], Default::default(), Device::Cpu)?;
+    let inputs = ModelInputs {
+        attention_mask: Some(&encoded.attention_mask),
+        ..Default::default()
+    };
+    let output = model.forward_with_options(
+        &encoded.input_ids,
+        SequenceClassificationInputs {
+            model: inputs,
+            labels: Some(&Tensor::f_from_slice(&[1i64])?),
+        },
+        true,
+    )?;
+    assert_eq!(output.logits.size(), [1, 3]);
+    output.loss.unwrap().f_backward()?;
+    assert!(vars.variables()["classifier.weight"].grad().defined());
+
+    let dir = tempfile::tempdir()?;
+    save_pretrained_with_tokenizer(dir.path(), model.config(), &vars, &tokenizer)?;
+    let (_, restored) =
+        AutoModelForSequenceClassification::from_pretrained(dir.path(), Device::Cpu)?;
+    let logits = restored
+        .forward_with_options(
+            &encoded.input_ids,
+            SequenceClassificationInputs {
+                model: inputs,
+                labels: None,
+            },
+            false,
+        )?
+        .logits;
+    assert!(
+        AutoTokenizer::from_pretrained(dir.path())?
+            .encode("Hello world!", None, Default::default())?
+            .get_ids()
+            .iter()
+            .map(|&n| i64::from(n))
+            .eq(Vec::<i64>::try_from(encoded.input_ids.f_get(0)?)?)
+    );
+    Tensor::write_safetensors(
+        &[("logits", logits)],
+        dir.path().join("rust_reference.safetensors"),
+    )?;
+    let output = std::process::Command::new(".venv/bin/python").args(["-I", "-c", r#"
+import sys
+from pathlib import Path
+import torch
+from safetensors.torch import load_file
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
+path = Path(sys.argv[1])
+model, info = AutoModelForSequenceClassification.from_pretrained(path, local_files_only=True, output_loading_info=True)
+assert not info["missing_keys"] and not info["mismatched_keys"], info
+encoded = AutoTokenizer.from_pretrained(path, local_files_only=True)("Hello world!", return_tensors="pt")
+with torch.no_grad():
+    torch.testing.assert_close(model(**encoded).logits, load_file(path / "rust_reference.safetensors")["logits"])
+"#]).arg(dir.path()).output()?;
+    ensure!(
+        output.status.success(),
+        "Python round trip failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    options
+        .config_overrides
+        .insert("num_labels".into(), json!(2));
+    let (_, resized) =
+        AutoModelForSequenceClassification::from_pretrained_with_options(dir.path(), options)?;
+    assert_eq!(resized.loading_info().unwrap().mismatched_keys.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "performs an HTTPS request to Hugging Face Hub"]
+fn downloads_public_hub_config_at_an_immutable_revision() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut hub = HubSnapshot::new("google-bert/bert-base-uncased");
+    hub.cache_dir = Some(temp.path().into());
+    let source = ModelSource::Hub(hub.clone());
+    let snapshot = source.resolve(SnapshotAssets::Config)?;
+    assert_eq!(AutoConfig::from_source(&source)?.model_type(), "bert");
+    hub.offline = true;
+    assert_eq!(
+        ModelSource::Hub(hub)
+            .resolve(SnapshotAssets::Config)?
+            .commit,
+        snapshot.commit
+    );
+    Ok(())
+}

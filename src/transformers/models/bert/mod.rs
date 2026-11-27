@@ -21,7 +21,10 @@ use crate::torch::nn::{
 
 pub use super::auto::ModelInputs as BertForwardOptions;
 pub use config::{BertConfig, BertProblemType};
-pub use heads::{BertForMaskedLm, BertForSequenceClassification};
+pub use heads::{
+    BertForMaskedLm, BertForQuestionAnswering, BertForSequenceClassification,
+    BertForTokenClassification,
+};
 pub(super) use heads::{masked_lm_checkpoint_alias, sequence_classifier_checkpoint_alias};
 
 fn normal(config: &BertConfig) -> nn::Init {

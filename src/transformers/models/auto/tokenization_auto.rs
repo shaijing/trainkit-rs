@@ -128,6 +128,39 @@ impl AutoTokenizer {
         })
     }
 
+    pub fn from_source(source: &super::ModelSource) -> Result<Self> {
+        let snapshot = source.resolve(super::SnapshotAssets::Tokenizer)?;
+        Self::from_pretrained(snapshot.directory)
+    }
+
+    /// Writes serialized tokenizer assets with padding metadata and truncation direction.
+    pub fn save_pretrained(&self, directory: impl AsRef<Path>) -> Result<()> {
+        let directory = directory.as_ref();
+        fs::create_dir_all(directory)?;
+        let mut tokenizer = self.tokenizer.clone();
+        tokenizer.with_padding(self.padding.clone());
+        let temp = tempfile::NamedTempFile::new_in(directory)?;
+        tokenizer
+            .save(temp.path(), false)
+            .map_err(tokenizer_error)?;
+        let settings = serde_json::json!({
+            "padding_side": self.padding.as_ref().map(|p| match p.direction {
+                tokenizers::PaddingDirection::Left => "left",
+                tokenizers::PaddingDirection::Right => "right",
+            }),
+            "truncation_side": match self.truncation.direction {
+                tokenizers::TruncationDirection::Left => "left",
+                tokenizers::TruncationDirection::Right => "right",
+            },
+            "pad_token": self.padding.as_ref().map(|p| &p.pad_token),
+        });
+        let metadata = tempfile::NamedTempFile::new_in(directory)?;
+        fs::write(metadata.path(), serde_json::to_vec_pretty(&settings)?)?;
+        temp.persist(directory.join("tokenizer.json"))?;
+        metadata.persist(directory.join("tokenizer_config.json"))?;
+        Ok(())
+    }
+
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.tokenizer.token_to_id(token)
     }

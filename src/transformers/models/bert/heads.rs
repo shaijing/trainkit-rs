@@ -225,3 +225,130 @@ pub(in crate::transformers::models) fn sequence_classifier_checkpoint_alias(
 ) -> Option<String> {
     name.strip_prefix("bert.").map(str::to_owned)
 }
+
+#[derive(Debug)]
+pub struct BertForTokenClassification {
+    pub bert: BertModel,
+    classifier: nn::Linear,
+    dropout: Dropout,
+}
+
+impl BertForTokenClassification {
+    pub fn new(path: &nn::Path<'_>, config: BertConfig) -> Result<Self> {
+        let bert = BertModel::new_with_pooling(&(path / "bert"), config, false)?;
+        let cfg = bert.config();
+        let classifier = linear(
+            path / "classifier",
+            cfg.hidden_size,
+            cfg.label_count()?,
+            cfg,
+        );
+        let dropout = Dropout {
+            p: cfg.classifier_dropout.unwrap_or(cfg.hidden_dropout_prob),
+        };
+        Ok(Self {
+            bert,
+            classifier,
+            dropout,
+        })
+    }
+}
+
+impl super::super::auto::TokenClassificationModel for BertForTokenClassification {
+    fn forward(
+        &self,
+        ids: &Tensor,
+        options: super::super::auto::TokenClassificationInputs<'_>,
+        train: bool,
+    ) -> Result<super::super::auto::TokenClassificationOutput> {
+        let hidden = self.bert.forward_hidden(ids, options.model, train)?;
+        let logits = hidden.apply_t(&self.dropout, train).apply(&self.classifier);
+        let loss = options
+            .labels
+            .map(|labels| -> Result<_> {
+                ensure!(
+                    labels.size() == ids.size()
+                        && labels.device() == logits.device()
+                        && labels.f_kind()? == Kind::Int64,
+                    "token classification labels must be int64 and match input shape and device"
+                );
+                Ok(logits
+                    .f_reshape([-1, logits.size()[2]])?
+                    .f_cross_entropy_loss(
+                        &labels.f_reshape([-1])?,
+                        None::<&Tensor>,
+                        Reduction::Mean,
+                        -100,
+                        0.0,
+                    )?)
+            })
+            .transpose()?;
+        Ok(super::super::auto::TokenClassificationOutput { logits, loss })
+    }
+}
+
+#[derive(Debug)]
+pub struct BertForQuestionAnswering {
+    pub bert: BertModel,
+    qa_outputs: nn::Linear,
+}
+
+impl BertForQuestionAnswering {
+    pub fn new(path: &nn::Path<'_>, config: BertConfig) -> Result<Self> {
+        ensure!(
+            config.label_count()? == 2,
+            "BERT question answering requires two output channels"
+        );
+        let bert = BertModel::new_with_pooling(&(path / "bert"), config, false)?;
+        let cfg = bert.config();
+        let qa_outputs = linear(path / "qa_outputs", cfg.hidden_size, 2, cfg);
+        Ok(Self { bert, qa_outputs })
+    }
+}
+
+impl super::super::auto::QuestionAnsweringModel for BertForQuestionAnswering {
+    fn forward(
+        &self,
+        ids: &Tensor,
+        options: super::super::auto::QuestionAnsweringInputs<'_>,
+        train: bool,
+    ) -> Result<super::super::auto::QuestionAnsweringOutput> {
+        let hidden = self.bert.forward_hidden(ids, options.model, train)?;
+        let logits = hidden.apply(&self.qa_outputs);
+        let start_logits = logits.f_select(-1, 0)?;
+        let end_logits = logits.f_select(-1, 1)?;
+        let loss = match (options.start_positions, options.end_positions) {
+            (None, None) => None,
+            (Some(start), Some(end)) => {
+                let (batch, seq) = ids.size2()?;
+                let loss = |scores: &Tensor, targets: &Tensor| -> Result<Tensor> {
+                    ensure!(
+                        targets.device() == ids.device()
+                            && targets.f_kind()? == Kind::Int64
+                            && matches!(targets.size().as_slice(), [b] | [b, 1] if *b == batch),
+                        "QA positions must be int64 [batch] or [batch,1] on the model device"
+                    );
+                    let targets = targets.f_reshape([batch])?.f_clamp(0, seq)?;
+                    Ok(scores.f_cross_entropy_loss(
+                        &targets,
+                        None::<&Tensor>,
+                        Reduction::Mean,
+                        seq,
+                        0.0,
+                    )?)
+                };
+                Some(
+                    loss(&start_logits, start)?
+                        .f_add(&loss(&end_logits, end)?)?
+                        .f_div_scalar(2.0)?,
+                )
+            }
+            _ => anyhow::bail!("question answering requires both start and end positions"),
+        };
+        Ok(super::super::auto::QuestionAnsweringOutput {
+            start_logits,
+            end_logits,
+            loss,
+        })
+    }
+}

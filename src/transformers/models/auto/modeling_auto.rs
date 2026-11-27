@@ -6,7 +6,9 @@ use anyhow::Result;
 use serde_json::{Map, Value};
 use tch::{Device, Kind, Tensor, nn};
 
-use super::{AutoConfig, AutoRegistry};
+use crate::transformers::generation::{CachedCausalLmOutput, GenerationOptions, KvCache, generate};
+
+use super::{AutoConfig, AutoRegistry, LoadingInfo, LoadingPolicy, ModelSource, SnapshotAssets};
 
 /// Options shared by the local pretrained model factories.
 #[derive(Debug, Clone)]
@@ -14,6 +16,9 @@ pub struct AutoLoadOptions {
     pub device: Device,
     /// Parameter dtype. `None` keeps the default VarStore dtype.
     pub kind: Option<Kind>,
+    /// Infer dtype from configuration or checkpoint metadata when kind is unset.
+    pub auto_dtype: bool,
+    pub loading_policy: LoadingPolicy,
     /// JSON overrides for supported configuration properties.
     pub config_overrides: Map<String, Value>,
 }
@@ -23,6 +28,8 @@ impl AutoLoadOptions {
         Self {
             device,
             kind: None,
+            auto_dtype: false,
+            loading_policy: LoadingPolicy::Strict,
             config_overrides: Map::new(),
         }
     }
@@ -83,11 +90,22 @@ pub trait CausalLanguageModel: Debug + Send {
         options: CausalLmInputs<'_>,
         train: bool,
     ) -> Result<CausalLmOutput>;
+
+    /// Prefill or decode with a previously returned cache.
+    fn forward_cached(
+        &self,
+        _input_ids: &Tensor,
+        _options: ModelInputs<'_>,
+        _cache: Option<&KvCache>,
+    ) -> Result<CachedCausalLmOutput> {
+        anyhow::bail!("this causal LM has no KV cache implementation")
+    }
 }
 
 #[derive(Debug)]
 pub struct AutoModel {
     pub(super) config: AutoConfig,
+    pub(super) loading_info: Option<LoadingInfo>,
     pub(super) model: Box<dyn BaseModel>,
 }
 
@@ -108,6 +126,23 @@ impl AutoModel {
         options: AutoLoadOptions,
     ) -> Result<(nn::VarStore, Self)> {
         AutoRegistry::default().load_model_with_options(directory, options)
+    }
+
+    /// Resolves a snapshot once and loads its model assets.
+    pub fn from_source(
+        source: &ModelSource,
+        options: AutoLoadOptions,
+    ) -> Result<(nn::VarStore, Self)> {
+        let snapshot = source.resolve(SnapshotAssets::Model)?;
+        Self::from_pretrained_with_options(snapshot.directory, options)
+    }
+
+    pub fn loading_info(&self) -> Option<&LoadingInfo> {
+        self.loading_info.as_ref()
+    }
+
+    pub fn save_pretrained(&self, directory: impl AsRef<Path>, vars: &nn::VarStore) -> Result<()> {
+        super::save_pretrained(directory, &self.config, vars)
     }
 
     pub fn config(&self) -> &AutoConfig {
@@ -133,6 +168,7 @@ impl AutoModel {
 #[derive(Debug)]
 pub struct AutoModelForCausalLm {
     pub(super) config: AutoConfig,
+    pub(super) loading_info: Option<LoadingInfo>,
     pub(super) model: Box<dyn CausalLanguageModel>,
 }
 
@@ -153,6 +189,41 @@ impl AutoModelForCausalLm {
         options: AutoLoadOptions,
     ) -> Result<(nn::VarStore, Self)> {
         AutoRegistry::default().load_causal_lm_with_options(directory, options)
+    }
+
+    /// Resolves a snapshot once and loads its model assets.
+    pub fn from_source(
+        source: &ModelSource,
+        options: AutoLoadOptions,
+    ) -> Result<(nn::VarStore, Self)> {
+        let snapshot = source.resolve(SnapshotAssets::Model)?;
+        Self::from_pretrained_with_options(snapshot.directory, options)
+    }
+
+    pub fn loading_info(&self) -> Option<&LoadingInfo> {
+        self.loading_info.as_ref()
+    }
+
+    pub fn save_pretrained(&self, directory: impl AsRef<Path>, vars: &nn::VarStore) -> Result<()> {
+        super::save_pretrained(directory, &self.config, vars)
+    }
+
+    pub fn forward_cached(
+        &self,
+        input_ids: &Tensor,
+        options: ModelInputs<'_>,
+        cache: Option<&KvCache>,
+    ) -> Result<CachedCausalLmOutput> {
+        self.model.forward_cached(input_ids, options, cache)
+    }
+
+    pub fn generate(
+        &self,
+        input_ids: &Tensor,
+        attention_mask: Option<&Tensor>,
+        options: GenerationOptions,
+    ) -> Result<Tensor> {
+        generate(self.model.as_ref(), input_ids, attention_mask, options)
     }
 
     pub fn config(&self) -> &AutoConfig {
@@ -201,7 +272,7 @@ pub struct SequenceClassificationOutput {
 }
 
 macro_rules! auto_task {
-    ($trait:ident, $auto:ident, $inputs:ident, $output:ident, $build:ident, $load:ident) => {
+    ($trait:ident, $auto:ident, $inputs:ident, $output:ident, $build:ident, $load:ident, $logits:ty, $select:expr) => {
         pub trait $trait: Debug + Send {
             fn forward(
                 &self,
@@ -214,6 +285,7 @@ macro_rules! auto_task {
         #[derive(Debug)]
         pub struct $auto {
             pub(super) config: AutoConfig,
+            pub(super) loading_info: Option<LoadingInfo>,
             pub(super) model: Box<dyn $trait>,
         }
 
@@ -236,14 +308,37 @@ macro_rules! auto_task {
                 AutoRegistry::default().$load(directory, options)
             }
 
+            /// Resolves a snapshot once and loads its model assets.
+            pub fn from_source(
+                source: &ModelSource,
+                options: AutoLoadOptions,
+            ) -> Result<(nn::VarStore, Self)> {
+                let snapshot = source.resolve(SnapshotAssets::Model)?;
+                Self::from_pretrained_with_options(snapshot.directory, options)
+            }
+
+            pub fn loading_info(&self) -> Option<&LoadingInfo> {
+                self.loading_info.as_ref()
+            }
+
+            pub fn save_pretrained(
+                &self,
+                directory: impl AsRef<Path>,
+                vars: &nn::VarStore,
+            ) -> Result<()> {
+                super::save_pretrained(directory, &self.config, vars)
+            }
+
             pub fn config(&self) -> &AutoConfig {
                 &self.config
             }
 
-            pub fn forward_t(&self, input_ids: &Tensor, train: bool) -> Result<Tensor> {
-                Ok(self
-                    .forward_with_options(input_ids, $inputs::default(), train)?
-                    .logits)
+            pub fn forward_t(&self, input_ids: &Tensor, train: bool) -> Result<$logits> {
+                Ok(($select)(self.forward_with_options(
+                    input_ids,
+                    $inputs::default(),
+                    train,
+                )?))
             }
 
             pub fn forward_with_options(
@@ -264,7 +359,9 @@ auto_task!(
     MaskedLmInputs,
     MaskedLmOutput,
     build_masked_lm,
-    load_masked_lm
+    load_masked_lm,
+    Tensor,
+    |output: MaskedLmOutput| output.logits
 );
 auto_task!(
     SequenceClassificationModel,
@@ -272,5 +369,54 @@ auto_task!(
     SequenceClassificationInputs,
     SequenceClassificationOutput,
     build_sequence_classification,
-    load_sequence_classification
+    load_sequence_classification,
+    Tensor,
+    |output: SequenceClassificationOutput| output.logits
+);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenClassificationInputs<'a> {
+    pub model: ModelInputs<'a>,
+    pub labels: Option<&'a Tensor>,
+}
+
+#[derive(Debug)]
+pub struct TokenClassificationOutput {
+    pub logits: Tensor,
+    pub loss: Option<Tensor>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QuestionAnsweringInputs<'a> {
+    pub model: ModelInputs<'a>,
+    pub start_positions: Option<&'a Tensor>,
+    pub end_positions: Option<&'a Tensor>,
+}
+
+#[derive(Debug)]
+pub struct QuestionAnsweringOutput {
+    pub start_logits: Tensor,
+    pub end_logits: Tensor,
+    pub loss: Option<Tensor>,
+}
+
+auto_task!(
+    TokenClassificationModel,
+    AutoModelForTokenClassification,
+    TokenClassificationInputs,
+    TokenClassificationOutput,
+    build_token_classification,
+    load_token_classification,
+    Tensor,
+    |output: TokenClassificationOutput| output.logits
+);
+auto_task!(
+    QuestionAnsweringModel,
+    AutoModelForQuestionAnswering,
+    QuestionAnsweringInputs,
+    QuestionAnsweringOutput,
+    build_question_answering,
+    load_question_answering,
+    (Tensor, Tensor),
+    |output: QuestionAnsweringOutput| (output.start_logits, output.end_logits)
 );

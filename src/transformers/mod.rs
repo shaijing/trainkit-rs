@@ -1,7 +1,11 @@
+pub mod generation;
 pub mod models;
 mod tokenization_utils;
 
 pub use models::auto::{
     AutoConfig, AutoLoadOptions, AutoModel, AutoModelForCausalLm, AutoModelForMaskedLm,
-    AutoModelForSequenceClassification, AutoRegistry, AutoTokenizer,
+    AutoModelForQuestionAnswering, AutoModelForSequenceClassification,
+    AutoModelForTokenClassification, AutoRegistry, AutoTokenizer, HubSnapshot, LoadingInfo,
+    LoadingPolicy, ModelSource, ResolvedSnapshot, SnapshotAssets, save_pretrained,
+    save_pretrained_with_tokenizer,
 };

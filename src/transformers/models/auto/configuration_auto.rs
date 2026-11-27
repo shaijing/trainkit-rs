@@ -95,6 +95,11 @@ impl AutoConfig {
         AutoRegistry::default().load_config(path)
     }
 
+    pub fn from_source(source: &super::ModelSource) -> Result<Self> {
+        let snapshot = source.resolve(super::SnapshotAssets::Config)?;
+        Self::from_pretrained(snapshot.directory)
+    }
+
     /// Builds the registered configuration with the given model type.
     pub fn for_model(model_type: &str, fields: Map<String, Value>) -> Result<Self> {
         AutoRegistry::default().config_for_model(model_type, fields)

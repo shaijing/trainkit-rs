@@ -9,7 +9,9 @@ use std::path::Path;
 
 use crate::torch::kernels::flash_attention::{FlashAttentionOptions, flash_attn};
 use anyhow::{Result, ensure};
-use tch::{Device, Kind, Reduction, Tensor, nn};
+use tch::{Device, Kind, Reduction, Tensor, nn, no_grad_guard};
+
+use crate::transformers::generation::{CachedCausalLmOutput, KvCache, LayerKv};
 
 use super::auto::{
     BaseModel, BaseModelOutput, CausalLanguageModel, ModelInputs, checkpoint::load_safetensors,
@@ -89,13 +91,39 @@ impl Block {
         config: &Gpt2Config,
         train: bool,
         oxide: bool,
+        past: Option<&LayerKv>,
+        present: Option<&mut Vec<LayerKv>>,
     ) -> Result<Tensor> {
         let (batch, seq, dim) = x.size3()?;
         let head_dim = dim / config.n_head;
         let qkv = self.c_attn.forward(&x.apply(&self.ln_1)).split(dim, -1);
         let reshape = |t: &Tensor| t.view([batch, seq, config.n_head, head_dim]);
-        let (q, k, v) = (reshape(&qkv[0]), reshape(&qkv[1]), reshape(&qkv[2]));
+        let (q, mut k, mut v) = (reshape(&qkv[0]), reshape(&qkv[1]), reshape(&qkv[2]));
         let dropout = if train { config.attn_pdrop } else { 0.0 };
+        if let Some(past) = past {
+            let expected = [batch, config.n_head, head_dim];
+            for tensor in [&past.key, &past.value] {
+                let (b, _, h, d) = tensor.size4()?;
+                ensure!(
+                    [b, h, d] == expected
+                        && tensor.device() == q.device()
+                        && tensor.f_kind()? == q.f_kind()?,
+                    "KV cache shape, device or dtype does not match GPT-2"
+                );
+            }
+            ensure!(
+                past.key.size() == past.value.size(),
+                "GPT-2 cache key and value shapes differ"
+            );
+            k = Tensor::f_cat(&[&past.key, &k], 1)?;
+            v = Tensor::f_cat(&[&past.value, &v], 1)?;
+        }
+        if let Some(present) = present {
+            present.push(LayerKv {
+                key: k.shallow_clone(),
+                value: v.shallow_clone(),
+            });
+        }
         let attention = if oxide
             && mask.is_none()
             && dropout == 0.0
@@ -213,10 +241,42 @@ impl Gpt2Model {
         options: ModelInputs<'_>,
         train: bool,
     ) -> Result<Tensor> {
+        Ok(self
+            .forward_hidden_impl(input_ids, options, train, None, false)?
+            .0)
+    }
+
+    fn forward_hidden_impl(
+        &self,
+        input_ids: &Tensor,
+        options: ModelInputs<'_>,
+        train: bool,
+        past: Option<&KvCache>,
+        cache_output: bool,
+    ) -> Result<(Tensor, KvCache)> {
         let (batch, seq) = input_ids.size2()?;
+        let offset = if let Some(past) = past {
+            ensure!(
+                past.layers.len() == self.h.len(),
+                "GPT-2 KV cache layer count mismatch"
+            );
+            let length = past.sequence_length()?;
+            for layer in &past.layers {
+                ensure!(
+                    layer.key.size4()?.1 == length && layer.value.size4()?.1 == length,
+                    "GPT-2 KV cache layers must have the same sequence length"
+                );
+            }
+            length
+        } else {
+            0
+        };
+        let total = offset
+            .checked_add(seq)
+            .ok_or_else(|| anyhow::anyhow!("GPT-2 context length overflow"))?;
         let device = self.wte.ws.device();
         ensure!(
-            batch > 0 && seq > 0 && seq <= self.config.n_positions,
+            batch > 0 && seq > 0 && total <= self.config.n_positions,
             "input must fit GPT-2 context"
         );
         ensure!(
@@ -228,9 +288,10 @@ impl Gpt2Model {
             ("token_type_ids", options.token_type_ids),
         ] {
             if let Some(tensor) = tensor {
+                let width = if name == "attention_mask" { total } else { seq };
                 ensure!(
-                    tensor.size() == [batch, seq] && tensor.device() == device,
-                    "{name} must have shape [{batch}, {seq}] on the model device"
+                    tensor.size() == [batch, width] && tensor.device() == device,
+                    "{name} must have shape [{batch}, {width}] on the model device"
                 );
                 ensure!(
                     name == "attention_mask" || tensor.kind() == Kind::Int64,
@@ -249,7 +310,7 @@ impl Gpt2Model {
             );
             positions.shallow_clone()
         } else {
-            Tensor::arange(seq, (Kind::Int64, device)).unsqueeze(0)
+            Tensor::f_arange_start(offset, total, (Kind::Int64, device))?.f_unsqueeze(0)?
         };
         let embed = |table: &nn::Embedding, indices: &Tensor| {
             Tensor::f_embedding(&table.ws, indices, -1, false, false)
@@ -259,14 +320,30 @@ impl Gpt2Model {
             x = x + embed(&self.wte, types)?;
         }
         x = x.dropout(self.config.embd_pdrop, train);
-        let mask = options.attention_mask.map(|mask| {
-            let causal = Tensor::ones([seq, seq], (Kind::Bool, device)).tril(0);
-            causal.logical_and(&mask.ne(0).view([batch, 1, 1, seq]))
-        });
-        for layer in &self.h {
-            x = layer.forward(&x, mask.as_ref(), &self.config, train, self.oxide)?;
+        let mask = if options.attention_mask.is_some() || offset > 0 {
+            let causal = Tensor::f_ones([seq, total], (Kind::Bool, device))?.f_tril(offset)?;
+            Some(match options.attention_mask {
+                Some(mask) => {
+                    causal.f_logical_and(&mask.f_ne(0)?.f_reshape([batch, 1, 1, total])?)?
+                }
+                None => causal,
+            })
+        } else {
+            None
+        };
+        let mut present = Vec::new();
+        for (index, layer) in self.h.iter().enumerate() {
+            x = layer.forward(
+                &x,
+                mask.as_ref(),
+                &self.config,
+                train,
+                self.oxide,
+                past.map(|cache| &cache.layers[index]),
+                cache_output.then_some(&mut present),
+            )?;
         }
-        Ok(x.apply(&self.ln_f))
+        Ok((x.apply(&self.ln_f), KvCache { layers: present }))
     }
 }
 
@@ -371,10 +448,7 @@ impl Gpt2LmHeadModel {
         let x = self
             .transformer
             .forward_hidden(input_ids, options.into(), train)?;
-        let logits = match &self.lm_head {
-            Some(head) => x.apply(head),
-            None => x.linear(&self.transformer.wte.ws, None::<&Tensor>),
-        };
+        let logits = self.project_logits(&x)?;
         let loss = options
             .labels
             .map(|labels| -> Result<Tensor> {
@@ -395,6 +469,29 @@ impl Gpt2LmHeadModel {
             .transpose()?;
         Ok(Gpt2Output { logits, loss })
     }
+
+    fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        Ok(match &self.lm_head {
+            Some(head) => hidden.f_linear(&head.ws, head.bs.as_ref())?,
+            None => hidden.f_linear(&self.transformer.wte.ws, None::<&Tensor>)?,
+        })
+    }
+
+    pub fn forward_cached(
+        &self,
+        input_ids: &Tensor,
+        options: ModelInputs<'_>,
+        past: Option<&KvCache>,
+    ) -> Result<CachedCausalLmOutput> {
+        let _guard = no_grad_guard();
+        let (hidden, cache) = self
+            .transformer
+            .forward_hidden_impl(input_ids, options, false, past, true)?;
+        Ok(CachedCausalLmOutput {
+            logits: self.project_logits(&hidden)?,
+            cache,
+        })
+    }
 }
 
 impl CausalLanguageModel for Gpt2LmHeadModel {
@@ -405,5 +502,14 @@ impl CausalLanguageModel for Gpt2LmHeadModel {
         train: bool,
     ) -> Result<Gpt2Output> {
         self.forward_with_options(input_ids, options, train)
+    }
+
+    fn forward_cached(
+        &self,
+        input_ids: &Tensor,
+        options: ModelInputs<'_>,
+        past: Option<&KvCache>,
+    ) -> Result<CachedCausalLmOutput> {
+        Gpt2LmHeadModel::forward_cached(self, input_ids, options, past)
     }
 }

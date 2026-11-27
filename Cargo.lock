@@ -4104,6 +4104,7 @@ dependencies = [
  "cuda-core",
  "cuda-device",
  "cuda-host",
+ "reqwest",
  "rivet-data",
  "rivet-vision",
  "safetensors",
