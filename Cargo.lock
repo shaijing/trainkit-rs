@@ -3075,7 +3075,7 @@ dependencies = [
 [[package]]
 name = "rivet-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/shaijing/rivet.git?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
+source = "git+file:///home/lingyu/ws/researchWS/data/rivet?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
 dependencies = [
  "gemm",
  "half",
@@ -3086,7 +3086,7 @@ dependencies = [
 [[package]]
 name = "rivet-data"
 version = "0.1.0"
-source = "git+ssh://git@github.com/shaijing/rivet.git?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
+source = "git+file:///home/lingyu/ws/researchWS/data/rivet?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3117,7 +3117,7 @@ dependencies = [
 [[package]]
 name = "rivet-exec"
 version = "0.1.0"
-source = "git+ssh://git@github.com/shaijing/rivet.git?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
+source = "git+file:///home/lingyu/ws/researchWS/data/rivet?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
 dependencies = [
  "crossbeam-channel",
  "rivet-core",
@@ -3129,7 +3129,7 @@ dependencies = [
 [[package]]
 name = "rivet-plan"
 version = "0.1.0"
-source = "git+ssh://git@github.com/shaijing/rivet.git?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
+source = "git+file:///home/lingyu/ws/researchWS/data/rivet?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3137,7 +3137,7 @@ dependencies = [
 [[package]]
 name = "rivet-vision"
 version = "0.1.0"
-source = "git+ssh://git@github.com/shaijing/rivet.git?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
+source = "git+file:///home/lingyu/ws/researchWS/data/rivet?branch=main#787a83a22e62d5f5171fdba59f3be2684b3142d1"
 dependencies = [
  "arrow",
  "arrow-array",

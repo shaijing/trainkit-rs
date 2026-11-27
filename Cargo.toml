@@ -9,8 +9,8 @@ clap = { version = "4", features = ["derive"] }
 cuda-core = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-core" }
 cuda-device = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-device" }
 cuda-host = { path = "/home/lingyu/ws/rustWS/cuda-rust/cuda-oxide/crates/cuda-host" }
-rivet-data = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main" }
-rivet-vision = { git = "ssh://git@github.com/shaijing/rivet.git", branch = "main", features = [
+rivet-data = { git = "file:///home/lingyu/ws/researchWS/data/rivet", branch = "main" }
+rivet-vision = { git = "file:///home/lingyu/ws/researchWS/data/rivet", branch = "main", features = [
   "blas",
 ] }
 safetensors = "0.3.3"
