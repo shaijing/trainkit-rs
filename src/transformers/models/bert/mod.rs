@@ -1,8 +1,10 @@
 //! BERT encoder and pooler with Hugging Face parameter names.
 
 mod config;
+mod heads;
 #[cfg(test)]
 mod tests;
+pub mod tokenization_bert;
 
 use std::path::Path;
 
@@ -18,7 +20,9 @@ use crate::torch::nn::{
 };
 
 pub use super::auto::ModelInputs as BertForwardOptions;
-pub use config::BertConfig;
+pub use config::{BertConfig, BertProblemType};
+pub use heads::{BertForMaskedLm, BertForSequenceClassification};
+pub(super) use heads::{masked_lm_checkpoint_alias, sequence_classifier_checkpoint_alias};
 
 fn normal(config: &BertConfig) -> nn::Init {
     nn::Init::Randn {
@@ -38,6 +42,16 @@ fn linear(path: nn::Path<'_>, input: i64, output: i64, config: &BertConfig) -> n
             bias: true,
         },
     )
+}
+
+fn activate(input: &Tensor, config: &BertConfig) -> Tensor {
+    match config.hidden_act.as_str() {
+        "relu" => input.apply(&Relu),
+        "silu" => input.apply(&Silu),
+        act => input.apply(&Gelu {
+            approximate: act != "gelu",
+        }),
+    }
 }
 
 fn layer_norm(path: nn::Path<'_>, config: &BertConfig) -> nn::LayerNorm {
@@ -211,13 +225,7 @@ impl Layer {
         .f_reshape([batch, tokens, width])?;
         let hidden = self.attention_output.forward(&attended, input, train)?;
         let intermediate = hidden.apply(&self.intermediate);
-        let activated = match config.hidden_act.as_str() {
-            "relu" => intermediate.apply(&Relu),
-            "silu" => intermediate.apply(&Silu),
-            act => intermediate.apply(&Gelu {
-                approximate: act != "gelu",
-            }),
-        };
+        let activated = activate(&intermediate, config);
         self.output.forward(&activated, &hidden, train)
     }
 }

@@ -3,6 +3,7 @@
 mod config;
 #[cfg(test)]
 mod tests;
+pub mod tokenization_gpt2;
 
 use std::path::Path;
 

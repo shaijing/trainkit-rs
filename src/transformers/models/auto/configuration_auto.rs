@@ -4,7 +4,7 @@ use std::{any::Any, fmt, fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::AutoRegistry;
 
@@ -35,10 +35,43 @@ impl AutoConfig {
         Self::from_typed(config, raw)
     }
 
-    pub(super) fn parse<C: ModelConfig>(raw: Value) -> Result<Self> {
-        let config: C = serde_json::from_value(raw.clone())
-            .with_context(|| format!("decoding {} configuration", C::MODEL_TYPE))?;
-        Self::from_typed(config, raw)
+    pub(super) fn parse<C: ModelConfig>(
+        mut raw: Value,
+        overrides: Map<String, Value>,
+    ) -> Result<(Self, Map<String, Value>)> {
+        ensure!(
+            !overrides.contains_key("model_type"),
+            "model_type cannot be overridden"
+        );
+        let decode = |raw: Value| {
+            serde_json::from_value::<C>(raw)
+                .with_context(|| format!("decoding {} configuration", C::MODEL_TYPE))
+        };
+        if overrides.is_empty() {
+            return Ok((Self::from_typed(decode(raw.clone())?, raw)?, overrides));
+        }
+        let raw_fields = raw
+            .as_object_mut()
+            .context("model configuration must be an object")?;
+        let mut pending = Map::new();
+        for (key, value) in overrides {
+            if raw_fields.contains_key(&key) {
+                raw_fields.insert(key, value);
+            } else {
+                pending.insert(key, value);
+            }
+        }
+        let defaults = serde_json::to_value(decode(raw.clone())?)?;
+        let raw_fields = raw.as_object_mut().expect("validated JSON object");
+        let mut unused = Map::new();
+        for (key, value) in pending {
+            if defaults.get(&key).is_some() {
+                raw_fields.insert(key, value);
+            } else {
+                unused.insert(key, value);
+            }
+        }
+        Ok((Self::from_typed(decode(raw.clone())?, raw)?, unused))
     }
 
     fn from_typed<C: ModelConfig>(config: C, raw: Value) -> Result<Self> {
@@ -60,6 +93,19 @@ impl AutoConfig {
     /// Loads `config.json` from a local directory or an explicit JSON file.
     pub fn from_pretrained(path: impl AsRef<Path>) -> Result<Self> {
         AutoRegistry::default().load_config(path)
+    }
+
+    /// Builds the registered configuration with the given model type.
+    pub fn for_model(model_type: &str, fields: Map<String, Value>) -> Result<Self> {
+        AutoRegistry::default().config_for_model(model_type, fields)
+    }
+
+    /// Returns the loaded configuration and overrides that were not used.
+    pub fn from_pretrained_with_overrides(
+        path: impl AsRef<Path>,
+        overrides: Map<String, Value>,
+    ) -> Result<(Self, Map<String, Value>)> {
+        AutoRegistry::default().load_config_with_overrides(path, overrides)
     }
 
     pub fn model_type(&self) -> &str {

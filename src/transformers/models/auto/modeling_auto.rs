@@ -3,9 +3,30 @@
 use std::{fmt::Debug, path::Path};
 
 use anyhow::Result;
-use tch::{Device, Tensor, nn};
+use serde_json::{Map, Value};
+use tch::{Device, Kind, Tensor, nn};
 
 use super::{AutoConfig, AutoRegistry};
+
+/// Options shared by the local pretrained model factories.
+#[derive(Debug, Clone)]
+pub struct AutoLoadOptions {
+    pub device: Device,
+    /// Parameter dtype. `None` keeps the default VarStore dtype.
+    pub kind: Option<Kind>,
+    /// JSON overrides for supported configuration properties.
+    pub config_overrides: Map<String, Value>,
+}
+
+impl AutoLoadOptions {
+    pub fn new(device: Device) -> Self {
+        Self {
+            device,
+            kind: None,
+            config_overrides: Map::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelInputs<'a> {
@@ -79,7 +100,14 @@ impl AutoModel {
         directory: impl AsRef<Path>,
         device: Device,
     ) -> Result<(nn::VarStore, Self)> {
-        AutoRegistry::default().load_model(directory, device)
+        Self::from_pretrained_with_options(directory, AutoLoadOptions::new(device))
+    }
+
+    pub fn from_pretrained_with_options(
+        directory: impl AsRef<Path>,
+        options: AutoLoadOptions,
+    ) -> Result<(nn::VarStore, Self)> {
+        AutoRegistry::default().load_model_with_options(directory, options)
     }
 
     pub fn config(&self) -> &AutoConfig {
@@ -117,7 +145,14 @@ impl AutoModelForCausalLm {
         directory: impl AsRef<Path>,
         device: Device,
     ) -> Result<(nn::VarStore, Self)> {
-        AutoRegistry::default().load_causal_lm(directory, device)
+        Self::from_pretrained_with_options(directory, AutoLoadOptions::new(device))
+    }
+
+    pub fn from_pretrained_with_options(
+        directory: impl AsRef<Path>,
+        options: AutoLoadOptions,
+    ) -> Result<(nn::VarStore, Self)> {
+        AutoRegistry::default().load_causal_lm_with_options(directory, options)
     }
 
     pub fn config(&self) -> &AutoConfig {
@@ -139,3 +174,103 @@ impl AutoModelForCausalLm {
         self.model.forward(input_ids, options, train)
     }
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MaskedLmInputs<'a> {
+    pub model: ModelInputs<'a>,
+    /// Token labels at their original positions. -100 skips a position.
+    pub labels: Option<&'a Tensor>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SequenceClassificationInputs<'a> {
+    pub model: ModelInputs<'a>,
+    pub labels: Option<&'a Tensor>,
+}
+
+#[derive(Debug)]
+pub struct MaskedLmOutput {
+    pub logits: Tensor,
+    pub loss: Option<Tensor>,
+}
+
+#[derive(Debug)]
+pub struct SequenceClassificationOutput {
+    pub logits: Tensor,
+    pub loss: Option<Tensor>,
+}
+
+macro_rules! auto_task {
+    ($trait:ident, $auto:ident, $inputs:ident, $output:ident, $build:ident, $load:ident) => {
+        pub trait $trait: Debug + Send {
+            fn forward(
+                &self,
+                input_ids: &Tensor,
+                options: $inputs<'_>,
+                train: bool,
+            ) -> Result<$output>;
+        }
+
+        #[derive(Debug)]
+        pub struct $auto {
+            pub(super) config: AutoConfig,
+            pub(super) model: Box<dyn $trait>,
+        }
+
+        impl $auto {
+            pub fn from_config(path: &nn::Path<'_>, config: &AutoConfig) -> Result<Self> {
+                AutoRegistry::default().$build(path, config)
+            }
+
+            pub fn from_pretrained(
+                directory: impl AsRef<Path>,
+                device: Device,
+            ) -> Result<(nn::VarStore, Self)> {
+                Self::from_pretrained_with_options(directory, AutoLoadOptions::new(device))
+            }
+
+            pub fn from_pretrained_with_options(
+                directory: impl AsRef<Path>,
+                options: AutoLoadOptions,
+            ) -> Result<(nn::VarStore, Self)> {
+                AutoRegistry::default().$load(directory, options)
+            }
+
+            pub fn config(&self) -> &AutoConfig {
+                &self.config
+            }
+
+            pub fn forward_t(&self, input_ids: &Tensor, train: bool) -> Result<Tensor> {
+                Ok(self
+                    .forward_with_options(input_ids, $inputs::default(), train)?
+                    .logits)
+            }
+
+            pub fn forward_with_options(
+                &self,
+                input_ids: &Tensor,
+                options: $inputs<'_>,
+                train: bool,
+            ) -> Result<$output> {
+                self.model.forward(input_ids, options, train)
+            }
+        }
+    };
+}
+
+auto_task!(
+    MaskedLanguageModel,
+    AutoModelForMaskedLm,
+    MaskedLmInputs,
+    MaskedLmOutput,
+    build_masked_lm,
+    load_masked_lm
+);
+auto_task!(
+    SequenceClassificationModel,
+    AutoModelForSequenceClassification,
+    SequenceClassificationInputs,
+    SequenceClassificationOutput,
+    build_sequence_classification,
+    load_sequence_classification
+);

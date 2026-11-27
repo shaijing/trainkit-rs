@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,11 @@ pub struct BertConfig {
     pub type_vocab_size: i64,
     pub initializer_range: f64,
     pub layer_norm_eps: f64,
+    pub tie_word_embeddings: bool,
+    pub classifier_dropout: Option<f64>,
+    pub num_labels: Option<i64>,
+    pub id2label: Option<BTreeMap<String, String>>,
+    pub problem_type: Option<BertProblemType>,
     pub pad_token_id: Option<i64>,
     pub position_embedding_type: String,
     pub is_decoder: bool,
@@ -44,6 +49,11 @@ impl Default for BertConfig {
             type_vocab_size: 2,
             initializer_range: 0.02,
             layer_norm_eps: 1e-12,
+            tie_word_embeddings: true,
+            classifier_dropout: None,
+            num_labels: None,
+            id2label: None,
+            problem_type: None,
             pad_token_id: Some(0),
             position_embedding_type: "absolute".into(),
             is_decoder: false,
@@ -52,7 +62,27 @@ impl Default for BertConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BertProblemType {
+    Regression,
+    SingleLabelClassification,
+    MultiLabelClassification,
+}
+
 impl BertConfig {
+    pub fn label_count(&self) -> Result<i64> {
+        let count = if let Some(count) = self.num_labels {
+            count
+        } else if let Some(labels) = &self.id2label {
+            i64::try_from(labels.len())?
+        } else {
+            2
+        };
+        ensure!(count > 0, "BERT requires at least one label");
+        Ok(count)
+    }
+
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -113,6 +143,12 @@ impl ModelConfig for BertConfig {
             "unsupported BERT activation {}",
             self.hidden_act
         );
+        ensure!(
+            self.classifier_dropout
+                .is_none_or(|p| (0.0..=1.0).contains(&p)),
+            "invalid BERT classifier dropout"
+        );
+        self.label_count()?;
         Ok(())
     }
 }

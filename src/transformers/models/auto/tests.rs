@@ -204,3 +204,313 @@ fn registry_supports_new_config_and_task_without_global_state() -> Result<()> {
     assert_eq!(vs.variables()["weight"].kind(), Kind::Float);
     Ok(())
 }
+
+#[test]
+fn auto_tokenizer_loads_bert_vocab_encodes_pairs_and_builds_tensors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"bert"}"#)?;
+    fs::write(
+        dir.path().join("vocab.txt"),
+        "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\nworld\n##s\n!\n",
+    )?;
+    let tokenizer = AutoTokenizer::from_pretrained(dir.path())?;
+    let pair = tokenizer.encode("Héllo worlds!", Some("hello"), TokenizerOptions::default())?;
+    assert_eq!(pair.get_ids(), [2, 5, 6, 7, 8, 3, 5, 3]);
+    assert_eq!(pair.get_type_ids(), [0, 0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(
+        tokenizer.decode(pair.get_ids(), true)?,
+        "hello worlds! hello"
+    );
+    let options = TokenizerOptions {
+        padding: TokenizerPadding::Longest,
+        ..Default::default()
+    };
+    let batch = tokenizer.encode_tensors(
+        &[("hello", None), ("hello worlds!", None)],
+        options,
+        Device::Cpu,
+    )?;
+    assert_eq!(batch.input_ids.size(), [2, 6]);
+    assert_eq!(
+        Vec::<i64>::try_from(batch.input_ids.f_get(0)?)?,
+        [2, 5, 3, 0, 0, 0]
+    );
+    assert_eq!(
+        Vec::<i64>::try_from(batch.attention_mask.f_get(0)?)?,
+        [1, 1, 1, 0, 0, 0]
+    );
+    let short = tokenizer.encode(
+        "hello worlds!",
+        None,
+        TokenizerOptions {
+            max_length: Some(4),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(short.get_ids(), [2, 5, 6, 3]);
+    assert!(
+        tokenizer
+            .encode(
+                "hello",
+                Some("world"),
+                TokenizerOptions {
+                    max_length: Some(2),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn auto_tokenizer_loads_gpt2_bpe_assets_and_tokenizer_json() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"gpt2"}"#)?;
+    fs::write(
+        dir.path().join("vocab.json"),
+        r#"{"<|endoftext|>":0,"h":1,"i":2,"hi":3}"#,
+    )?;
+    fs::write(dir.path().join("merges.txt"), "#version: 0.2\nh i\n")?;
+    let tokenizer = AutoTokenizer::from_pretrained(dir.path())?;
+    let encoded = tokenizer.encode("hi", None, TokenizerOptions::default())?;
+    assert_eq!(encoded.get_ids(), [3]);
+    assert_eq!(tokenizer.decode(&[0, 3], true)?, "hi");
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"add_bos_token":true}"#,
+    )?;
+    let tokenizer = AutoTokenizer::from_pretrained(dir.path())?;
+    assert_eq!(
+        tokenizer.encode("hi", None, Default::default())?.get_ids(),
+        [0, 3]
+    );
+
+    let file = dir.path().join("tokenizer.json");
+    let model = tokenizers::models::bpe::BPE::from_file(
+        dir.path().join("vocab.json").to_str().unwrap(),
+        dir.path().join("merges.txt").to_str().unwrap(),
+    )
+    .build()
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tokenizers::Tokenizer::new(model)
+        .save(&file, false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert_eq!(
+        AutoTokenizer::from_pretrained(file)?
+            .encode("hi", None, Default::default())?
+            .get_ids(),
+        [3]
+    );
+    Ok(())
+}
+
+#[test]
+fn auto_tasks_load_bert_heads_and_honor_dtype_and_config_overrides() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let config_path = temp.path().join("config.json");
+    let config = AutoConfig::for_model(
+        "bert",
+        json!({
+            "vocab_size": 9, "hidden_size": 8, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "intermediate_size": 12, "max_position_embeddings": 8,
+            "hidden_dropout_prob": 0.0, "attention_probs_dropout_prob": 0.0,
+            "id2label": {"0": "a", "1": "b", "2": "c"},
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    )?;
+    fs::write(&config_path, serde_json::to_vec(config.as_json())?)?;
+    let overrides = json!({"classifier_dropout": 0.0, "unrecognized": 3})
+        .as_object()
+        .unwrap()
+        .clone();
+    let (overridden, unused) = AutoConfig::from_pretrained_with_overrides(temp.path(), overrides)?;
+    assert_eq!(
+        overridden
+            .downcast_ref::<BertConfig>()
+            .unwrap()
+            .classifier_dropout,
+        Some(0.0)
+    );
+    assert_eq!(unused["unrecognized"], 3);
+
+    let ids = Tensor::f_from_slice(&[1i64, 2, 3])?.f_reshape([1, 3])?;
+    let vars = nn::VarStore::new(Device::Cpu);
+    let lm = AutoModelForMaskedLm::from_config(&vars.root(), &config)?;
+    let params = vars.variables();
+    assert!(!params.contains_key("cls.predictions.decoder.weight"));
+    let weights: Vec<_> = params
+        .into_iter()
+        .map(|(name, tensor)| {
+            let name = if name == "cls.predictions.bias" {
+                "cls.predictions.decoder.bias".into()
+            } else {
+                name
+            };
+            (name, tensor)
+        })
+        .collect();
+    let weights_path = temp.path().join("model.safetensors");
+    Tensor::write_safetensors(&weights, &weights_path)?;
+    let (_, restored) = AutoModelForMaskedLm::from_pretrained(temp.path(), Device::Cpu)?;
+    assert!(
+        lm.forward_t(&ids, false)?
+            .f_equal(&restored.forward_t(&ids, false)?)?
+    );
+    let output = lm.forward_with_options(
+        &ids,
+        MaskedLmInputs {
+            labels: Some(&ids),
+            ..Default::default()
+        },
+        true,
+    )?;
+    assert_eq!(output.logits.size(), [1, 3, 9]);
+    output.loss.unwrap().f_backward()?;
+    assert!(
+        vars.variables()["bert.embeddings.word_embeddings.weight"]
+            .grad()
+            .defined()
+    );
+
+    let vars = nn::VarStore::new(Device::Cpu);
+    let classifier = AutoModelForSequenceClassification::from_config(&vars.root(), &config)?;
+    let output = classifier.forward_with_options(
+        &ids,
+        SequenceClassificationInputs {
+            labels: Some(&Tensor::f_from_slice(&[1i64])?),
+            ..Default::default()
+        },
+        true,
+    )?;
+    assert_eq!(output.logits.size(), [1, 3]);
+    output.loss.unwrap().f_backward()?;
+    assert!(vars.variables()["classifier.weight"].grad().defined());
+    Tensor::write_safetensors(
+        &vars.variables().into_iter().collect::<Vec<_>>(),
+        weights_path,
+    )?;
+    let mut options = AutoLoadOptions::new(Device::Cpu);
+    options.kind = Some(Kind::Double);
+    options
+        .config_overrides
+        .insert("classifier_dropout".into(), json!(0.0));
+    let (store, loaded) =
+        AutoModelForSequenceClassification::from_pretrained_with_options(temp.path(), options)?;
+    assert_eq!(store.variables()["classifier.weight"].kind(), Kind::Double);
+    assert_eq!(loaded.forward_t(&ids, false)?.kind(), Kind::Double);
+    assert!(loaded.forward_t(&ids, false)?.f_allclose(
+        &output.logits.f_to_kind(Kind::Double)?,
+        1e-5,
+        1e-5,
+        false
+    )?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local fixture from python/tests/tinybert_reference.py"]
+fn tinybert_auto_tokenizer_and_masked_lm_match_python() -> Result<()> {
+    let folder = std::env::var_os("TRAINKIT_TINYBERT_SNAPSHOT")
+        .map(std::path::PathBuf::from)
+        .context("set TRAINKIT_TINYBERT_SNAPSHOT to the fixture directory")?;
+    let reference: HashMap<_, _> =
+        Tensor::read_safetensors(folder.join("masked_lm_reference.safetensors"))?
+            .into_iter()
+            .collect();
+    let tokenizer = AutoTokenizer::from_pretrained(&folder)?;
+    let batch = tokenizer.encode_tensors(
+        &[
+            ("Héllo world!", Some("This is TinyBERT.")),
+            ("A test", Some("Masked language modelling.")),
+        ],
+        TokenizerOptions {
+            padding: TokenizerPadding::Longest,
+            ..Default::default()
+        },
+        Device::Cpu,
+    )?;
+    assert!(batch.input_ids.f_equal(&reference["input_ids"])?);
+    assert!(batch.attention_mask.f_equal(&reference["attention_mask"])?);
+    assert!(batch.token_type_ids.f_equal(&reference["token_type_ids"])?);
+    let (_, model) = AutoModelForMaskedLm::from_pretrained(folder, Device::Cpu)?;
+    let output = tch::no_grad(|| {
+        model.forward_with_options(
+            &batch.input_ids,
+            MaskedLmInputs {
+                model: ModelInputs {
+                    attention_mask: Some(&batch.attention_mask),
+                    token_type_ids: Some(&batch.token_type_ids),
+                    ..Default::default()
+                },
+                labels: None,
+            },
+            false,
+        )
+    })?;
+    let delta = output
+        .logits
+        .f_sub(&reference["logits"])?
+        .f_abs()?
+        .f_max()?
+        .f_double_value(&[])?;
+    println!("TinyBERT AutoTokenizer IDs match; masked LM max absolute error {delta:.8e}");
+    assert!(
+        output
+            .logits
+            .f_allclose(&reference["logits"], 2e-5, 2e-5, false)?
+    );
+    Ok(())
+}
+
+#[test]
+fn tokenizer_metadata_prioritizes_explicit_classes_and_reuses_family_aliases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    fs::write(
+        path.join("vocab.txt"),
+        "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhi\n",
+    )?;
+    fs::write(
+        path.join("vocab.json"),
+        r#"{"<|endoftext|>":0,"h":1,"i":2,"hi":3}"#,
+    )?;
+    fs::write(path.join("merges.txt"), "#version: 0.2\nh i\n")?;
+    assert!(
+        format!("{:#}", AutoTokenizer::from_pretrained(path).unwrap_err()).contains("ambiguous")
+    );
+
+    let config = path.join("config.json");
+    let settings = path.join("tokenizer_config.json");
+    let ids = |expected: &[u32]| -> Result<()> {
+        let tokenizer = AutoTokenizer::from_pretrained(path)?;
+        assert_eq!(
+            tokenizer
+                .encode("hi", None, TokenizerOptions::default())?
+                .get_ids(),
+            expected
+        );
+        Ok(())
+    };
+    fs::write(&config, r#"{"model_type":"electra"}"#)?;
+    ids(&[2, 5, 3])?;
+    fs::write(&settings, r#"{"tokenizer_class":"GPT2TokenizerFast"}"#)?;
+    ids(&[3])?;
+
+    fs::write(
+        &config,
+        r#"{"model_type":"gptj","tokenizer_class":"BertTokenizer"}"#,
+    )?;
+    ids(&[3])?;
+    fs::remove_file(&settings)?;
+    ids(&[2, 5, 3])?;
+    fs::write(&config, r#"{"model_type":"gptj"}"#)?;
+    ids(&[3])?;
+
+    fs::remove_file(path.join("vocab.json"))?;
+    let error = AutoTokenizer::from_pretrained(path).unwrap_err();
+    assert!(format!("{error:#}").contains("GPT2Tokenizer requires vocab.json, merges.txt"));
+    Ok(())
+}

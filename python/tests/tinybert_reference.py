@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
-from transformers import AutoModel
+from transformers import AutoModel, AutoModelForMaskedLM, AutoTokenizer
 
 
 def main():
@@ -45,15 +45,37 @@ def main():
             token_type_ids=token_type_ids,
         )
 
+    tokenizer = AutoTokenizer.from_pretrained(args.snapshot, local_files_only=True)
+    encoded = tokenizer(
+        ["Héllo world!", "A test"],
+        ["This is TinyBERT.", "Masked language modelling."],
+        padding=True,
+        return_tensors="pt",
+    )
+    masked_lm, loading = AutoModelForMaskedLM.from_pretrained(
+        args.snapshot,
+        local_files_only=True,
+        use_safetensors=False,
+        output_loading_info=True,
+    )
+    if loading["missing_keys"] or loading["mismatched_keys"]:
+        raise ValueError(f"Incomplete masked-LM checkpoint: {loading}")
+    masked_lm.eval()
+    with torch.no_grad():
+        masked_logits = masked_lm(**encoded).logits
+
     args.output.mkdir(parents=True)
     (args.output / "config.json").write_bytes(
         (args.snapshot / "config.json").read_bytes()
     )
+    (args.output / "vocab.txt").write_bytes(
+        (args.snapshot / "vocab.txt").read_bytes()
+    )
     save_file(
         {
-            key: value.contiguous()
+            key: value.contiguous().clone()
             for key, value in weights.items()
-            if key.startswith("bert.")
+            if key.startswith(("bert.", "cls.predictions."))
         },
         args.output / "model.safetensors",
     )
@@ -66,6 +88,11 @@ def main():
             "pooler_output": reference.pooler_output.contiguous(),
         },
         args.output / "reference.safetensors",
+    )
+
+    save_file(
+        {**dict(encoded), "logits": masked_logits.contiguous()},
+        args.output / "masked_lm_reference.safetensors",
     )
 
 
