@@ -13,6 +13,7 @@ use super::schedule_kernel::{CombineProblem, kernels};
 
 pub(crate) const LOGICAL_QUERY_TILE: u32 = 128;
 pub(crate) const KEY_MICROTILE: u32 = 16;
+pub(crate) const DECODE_KEY_STAGE: u32 = 2 * KEY_MICROTILE;
 pub(crate) const STAGE_QUERY: u32 = 1;
 pub(crate) const VECTOR_OUTPUT: u32 = 2;
 pub(crate) const DECODE_WIDE_KV: u32 = 4;
@@ -395,7 +396,7 @@ fn forward_geometry(
     let vector_output = !short_decode && bucket <= 128;
     let wide_kv = sm89 && short_decode && problem.head_dim == 128 && problem.max_seqlen_k > 128;
     let physical_key_tile = if wide_kv {
-        2 * KEY_MICROTILE
+        DECODE_KEY_STAGE
     } else {
         KEY_MICROTILE
     };
@@ -506,7 +507,6 @@ pub(crate) fn prepare(
         problem.num_heads / problem.num_kv_heads
     };
     let heads = problem.num_heads / group;
-    let logical_n = logical_key_tile(problem, varlen && splits > 1, append_kv);
     let mut geometry = forward_geometry(
         problem,
         group,
@@ -530,6 +530,16 @@ pub(crate) fn prepare(
     if balance_splits {
         geometry.flags |= DECODE_BALANCED_SPLITS;
     }
+    // Page-sized multiples of the physical stage benefit from stage-aligned
+    // splits. Offsets from left padding still use the cross-page copy path.
+    let logical_n = if balance_splits
+        && problem.page_size != 0
+        && problem.page_size.is_multiple_of(DECODE_KEY_STAGE)
+    {
+        DECODE_KEY_STAGE
+    } else {
+        logical_key_tile(problem, varlen && splits > 1, append_kv)
+    };
     let query_blocks =
         |q: u32, tile: u32| (u64::from(q) * u64::from(group)).div_ceil(u64::from(tile));
     let total_blocks = sequences
@@ -539,7 +549,12 @@ pub(crate) fn prepare(
     let target_blocks_per_sm =
         ((total_blocks as f32 * 1.1 * heads as f32 / sms as f32).ceil() as u64).max(1);
     let swizzle_heads = problem.causal != 0 || local;
-    let persistent = !empty_kv && ((!varlen && problem.causal != 0) || (varlen && splits > 1));
+    // Small-Q balanced splits have short, similarly sized tasks. Give each
+    // task a CTA so the hardware scheduler can keep multiple CTAs resident.
+    let indexed_decode = balance_splits && !empty_kv;
+    let persistent = !indexed_decode
+        && !empty_kv
+        && ((!varlen && problem.causal != 0) || (varlen && splits > 1));
     let (mut order, split_counts): (Vec<_>, Vec<_>) = sequences
         .iter()
         .enumerate()
@@ -603,7 +618,7 @@ pub(crate) fn prepare(
     }
     let mut task_count = 0u32;
     let mut batch_order = Vec::new();
-    if persistent {
+    if persistent || indexed_decode {
         batch_order.reserve_exact(order.len());
         for (mut item, _) in order {
             let tasks = item
@@ -618,12 +633,14 @@ pub(crate) fn prepare(
             batch_order.push(item);
         }
         ensure!(
-            task_count <= u32::MAX - sms,
+            !persistent || task_count <= u32::MAX - sms,
             "persistent scheduler semaphore would overflow"
         );
     }
     let grid = if persistent {
         (sms.min(task_count).max(1), 1, 1)
+    } else if indexed_decode {
+        (task_count.max(1), 1, 1)
     } else {
         let grid_x = query_blocks(problem.max_seqlen_q, geometry.query_tile) * u64::from(splits);
         ensure!(

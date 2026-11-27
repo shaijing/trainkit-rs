@@ -6,15 +6,17 @@ use cuda_host::cuda_module;
 pub mod kernels {
     use super::super::metadata::{ForwardProblem, Sequence};
     use super::super::schedule::{
-        DECODE_BALANCED_SPLITS, ForwardSchedule, KEY_MICROTILE, LOGICAL_QUERY_TILE, STAGE_QUERY,
-        VECTOR_OUTPUT, WorkTile,
+        DECODE_BALANCED_SPLITS, DECODE_KEY_STAGE, ForwardSchedule, KEY_MICROTILE,
+        LOGICAL_QUERY_TILE, STAGE_QUERY, VECTOR_OUTPUT, WorkTile,
     };
     use cuda_device::async_copy::{cp_async_ca_16, cp_async_commit_group, cp_async_wait_all};
     use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
     use cuda_device::convert::{cvt_bf16x2_f32, cvt_f16x2_f32};
     use cuda_device::float::{ex2_approx_f32, lg2_approx_f32, tanh_approx_f32};
     use cuda_device::vector::{F32x2, U32x4};
-    use cuda_device::wmma::{mma_m16n8k16_f32_bf16, mma_m16n8k16_f32_f16};
+    use cuda_device::wmma::{
+        ldmatrix_x2, ldmatrix_x2_trans, mma_m16n8k16_f32_bf16, mma_m16n8k16_f32_f16,
+    };
     use cuda_device::{
         DynamicSharedArray, SharedArray, kernel, launch_bounds, launch_contract, thread, warp,
     };
@@ -162,7 +164,7 @@ pub mod kernels {
         tid: usize,
     ) {
         const WIDTH: usize = 128;
-        const ROWS: usize = 2 * KEY_TILE as usize;
+        const ROWS: usize = DECODE_KEY_STAGE as usize;
         let active = (last - first).min(ROWS as u32);
         let linear = p.page_size == 0
             || (seq.k_start + first) % p.page_size <= p.page_size.saturating_sub(active)
@@ -626,7 +628,7 @@ pub mod kernels {
         };
         let use_shared_q = flags & STAGE_QUERY != 0;
         let vector_output = flags & VECTOR_OUTPUT != 0 && !split_output;
-        let stage_rows = if WIDE_KV { 2 * KEY_TILE } else { KEY_TILE };
+        let stage_rows = if WIDE_KV { DECODE_KEY_STAGE } else { KEY_TILE };
         let tile_elements = stage_rows as usize * WIDTH;
         let shared_q = if use_shared_q {
             unsafe { smem.add(stages as usize * 2 * tile_elements) }
@@ -732,8 +734,28 @@ pub mod kernels {
                 for group in 0..GROUPS {
                     thread::__unroll_config::<0>();
                     let col = group * MMA_K + pair;
-                    let kl = unsafe { key_fragment::<WIDTH>(sk, row, col) };
-                    let kr = unsafe { key_fragment::<WIDTH>(sk, row + 8, col) };
+                    let (kl, kr) = unsafe {
+                        if WIDE_KV {
+                            // The first 16 lanes supply aligned row addresses
+                            // for the two 8x8 K matrices in each B fragment.
+                            let matrix_row = (lane & 7) as usize;
+                            let matrix_col = group * MMA_K + (lane & 8) as usize;
+                            (
+                                ldmatrix_x2(
+                                    sk.add(shared_index::<WIDTH>(matrix_row, matrix_col)).cast(),
+                                ),
+                                ldmatrix_x2(
+                                    sk.add(shared_index::<WIDTH>(matrix_row + 8, matrix_col))
+                                        .cast(),
+                                ),
+                            )
+                        } else {
+                            (
+                                key_fragment::<WIDTH>(sk, row, col),
+                                key_fragment::<WIDTH>(sk, row + 8, col),
+                            )
+                        }
+                    };
                     let q_frag = if use_shared_q {
                         unsafe {
                             [
@@ -790,7 +812,18 @@ pub mod kernels {
                     for half in 0..2 {
                         thread::__unroll_config::<0>();
                         let col = group * MMA_K + half * MMA_N + row;
-                        let v = unsafe { value_fragment::<WIDTH>(sv, pair, col) };
+                        let v = unsafe {
+                            if WIDE_KV {
+                                // Transpose the two V matrices to pair rows
+                                // along the PV reduction dimension.
+                                ldmatrix_x2_trans(
+                                    sv.add(shared_index::<WIDTH>((lane & 15) as usize, col - row))
+                                        .cast(),
+                                )
+                            } else {
+                                value_fragment::<WIDTH>(sv, pair, col)
+                            }
+                        };
                         let old = output_fragments[group][half];
                         output_fragments[group][half] = mma(
                             [old[0] * old0, old[1] * old0, old[2] * old1, old[3] * old1],
@@ -1018,6 +1051,16 @@ pub mod kernels {
                     return;
                 }
                 work
+            } else if WIDE_KV
+                && !schedule.is_null()
+                && unsafe { (*schedule).geometry_flags } & DECODE_BALANCED_SPLITS != 0
+            {
+                let s = unsafe { &*schedule };
+                let ticket = thread::blockIdx_x();
+                if ticket >= s.task_count {
+                    return;
+                }
+                unsafe { s.work_tile(p.batch_size, ticket) }
             } else {
                 let splits = if schedule.is_null() {
                     1
