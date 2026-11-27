@@ -1,13 +1,16 @@
-//! Train CIFAR-10 ResNet-18 with Rust SGD and Rivet Lance data loading.
+//! Train CIFAR-10 ResNet-18 with Rust SGD and Rivet Arrow IPC File data loading.
+//!
+//! Prepare the default dataset and run one training and evaluation batch:
+//!
+//! ```sh
+//! rivet download torch:CIFAR10 --format arrow
+//! just run-tch --locked --example cifar10_resnet18_tch -- --smoke
+//! ```
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use trainkit::torch::amp::autocast;
-use trainkit::torch::models::resnet::resnet18_c;
-use trainkit::torch::optim::lr_scheduler::{LrScheduler, Schedule};
-use trainkit::torch::optim::sgd::{Sgd, SgdConfig};
 use clap::Parser;
 use rivet_data::dataset::DatasetLoadResult;
 use rivet_vision::api::{DatasetLocation, LoadDatasetOptions, load_dataset};
@@ -17,6 +20,10 @@ use tch::nn::{self, ModuleT};
 use tch::{Device, Kind, Tensor};
 use tracing::info;
 use tracing_subscriber::fmt::time::ChronoLocal;
+use trainkit::torch::amp::autocast;
+use trainkit::torch::models::resnet::resnet18_c;
+use trainkit::torch::optim::lr_scheduler::{LrScheduler, Schedule};
+use trainkit::torch::optim::sgd::{Sgd, SgdConfig};
 
 const SIDE: usize = 32;
 const CHANNELS: usize = 3;
@@ -25,13 +32,13 @@ const MEAN: [f32; CHANNELS] = [0.4914, 0.4822, 0.4465];
 const STD: [f32; CHANNELS] = [0.2470, 0.2435, 0.2616];
 
 #[derive(Parser)]
-#[command(about = "Train a ResNet-18 on a Rivet CIFAR-10 Lance dataset with tch and SGD")]
+#[command(about = "Train a ResNet-18 on CIFAR-10 with Rivet Arrow IPC File, tch, and SGD")]
 struct Args {
-    /// Rivet dataset source or local Lance root (default: torch:CIFAR10).
-    /// For torch: sources, prepare the Lance cache with rivet download <source> --format lance.
+    /// Rivet dataset source or local Arrow IPC dataset directory (default: torch:CIFAR10).
+    /// For torch: sources, prepare the cache with rivet download <source> --format arrow.
     #[arg(long, conflicts_with = "data_dir")]
     dataset: Option<String>,
-    /// Local Lance root containing the train and test splits.
+    /// Local dataset directory containing train.arrow and test.arrow.
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Number of Rivet data loading workers.
@@ -129,13 +136,15 @@ fn main() -> Result<()> {
             && source.starts_with("torch:")
         {
             return format!(
-                "opening {source}; prepare its Lance cache with rivet download '{source}' --format lance"
+                "opening {source}; prepare its Arrow IPC File cache with rivet download '{source}' --format arrow"
             );
         }
         format!("opening {location:?}")
     })?;
     let DatasetLoadResult::Bundle(bundle) = loaded else {
-        anyhow::bail!("CIFAR-10 requires a dataset with train and test splits");
+        anyhow::bail!(
+            "CIFAR-10 requires both train and test splits; pass the dataset directory instead of a single split file"
+        );
     };
     let train = bundle
         .split("train")
