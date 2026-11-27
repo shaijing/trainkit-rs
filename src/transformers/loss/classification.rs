@@ -153,3 +153,33 @@ pub fn question_answering_loss_with_options(
             .f_div_scalar(2.0)?,
     ))
 }
+
+/// Selects the last non-padding logit per example for decoder classifiers.
+pub(in crate::transformers) fn last_token_logits(
+    logits: &Tensor,
+    ids: &Tensor,
+    pad: Option<i64>,
+) -> Result<Tensor> {
+    let (batch, seq, classes) = logits.size3()?;
+    ensure!(
+        ids.size() == [batch, seq] && seq > 0 && ids.device() == logits.device(),
+        "token IDs must match classifier logits"
+    );
+    if let Some(pad) = pad {
+        let positions = Tensor::f_arange(seq, (Kind::Int64, ids.device()))?;
+        let index = ids
+            .f_ne(pad)?
+            .f_to_kind(Kind::Int64)?
+            .f_mul(&positions)?
+            .f_argmax(-1, false)?
+            .f_reshape([batch, 1, 1])?
+            .f_expand([batch, 1, classes], true)?;
+        Ok(logits.f_gather(1, &index, false)?.f_squeeze_dim(1)?)
+    } else {
+        ensure!(
+            batch == 1,
+            "batched decoder classification requires pad_token_id"
+        );
+        Ok(logits.f_select(1, -1)?)
+    }
+}

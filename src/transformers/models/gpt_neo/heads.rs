@@ -1,10 +1,13 @@
 //! GPT-Neo task heads with Hugging Face checkpoint names.
 
 use anyhow::{Result, ensure};
-use tch::{Kind, Tensor, nn};
+use tch::{Tensor, nn};
 
 use crate::transformers::{
-    loss::{question_answering_loss, sequence_classification_loss, token_classification_loss},
+    loss::{
+        last_token_logits, question_answering_loss, sequence_classification_loss,
+        token_classification_loss,
+    },
     models::auto::{
         QuestionAnsweringInputs, QuestionAnsweringModel, QuestionAnsweringOutput,
         SequenceClassificationInputs, SequenceClassificationModel, SequenceClassificationOutput,
@@ -42,7 +45,7 @@ impl SequenceClassificationModel for GptNeoForSequenceClassification {
         options: SequenceClassificationInputs<'_>,
         train: bool,
     ) -> Result<SequenceClassificationOutput> {
-        let (batch, seq) = ids.size2()?;
+        let (batch, _) = ids.size2()?;
         let cfg = self.transformer.config();
         ensure!(
             cfg.pad_token_id.is_some() || batch == 1,
@@ -53,25 +56,7 @@ impl SequenceClassificationModel for GptNeoForSequenceClassification {
             .forward_with_options(ids, options.model, train)?;
         let scores = project(&hidden, &self.score)?;
         let labels = cfg.label_count()?;
-        let logits = if let Some(pad) = cfg.pad_token_id {
-            let positions = Tensor::f_arange(seq, (Kind::Int64, ids.device()))?;
-            let last = ids
-                .f_ne(pad)?
-                .f_to_kind(Kind::Int64)?
-                .f_mul(&positions)?
-                .f_argmax(-1, false)?;
-            scores
-                .f_gather(
-                    1,
-                    &last
-                        .f_reshape([batch, 1, 1])?
-                        .f_expand([batch, 1, labels], true)?,
-                    false,
-                )?
-                .f_squeeze_dim(1)?
-        } else {
-            scores.f_select(1, -1)?
-        };
+        let logits = last_token_logits(&scores, ids, cfg.pad_token_id)?;
         let loss = options
             .labels
             .map(|target| sequence_classification_loss(&logits, target, labels, cfg.problem_type))

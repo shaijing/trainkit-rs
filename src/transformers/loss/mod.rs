@@ -8,6 +8,7 @@ mod segmentation;
 #[cfg(test)]
 mod tests;
 
+pub(super) use classification::last_token_logits;
 pub use classification::*;
 pub use language_model::*;
 pub use loss_ctc::{CtcLossOptions, ctc_loss};
