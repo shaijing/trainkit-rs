@@ -841,3 +841,75 @@ fn downloads_public_hub_config_at_an_immutable_revision() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn tokenizer_registry_supports_custom_classes_without_modifying_auto_dispatch() -> Result<()> {
+    use tokenizers::Tokenizer;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\n";
+    fs::write(path.join("custom_vocab.txt"), vocab)?;
+    fs::write(path.join("config.json"), r#"{"model_type":"custom_text"}"#)?;
+    assert!(AutoTokenizer::from_pretrained(path).is_err());
+
+    fn load(directory: &Path, settings: &Value, specials: &Value) -> Result<Tokenizer> {
+        crate::transformers::models::bert::tokenization_bert::from_vocab(
+            directory.join("custom_vocab.txt"),
+            settings,
+            specials,
+        )
+    }
+    let mut registry = TokenizerRegistry::default();
+    let registration = TokenizerRegistration {
+        class: "CustomTokenizer",
+        assets: &["custom_vocab.txt"],
+        default_pad_token: Some("[PAD]"),
+        load,
+    };
+    assert!(
+        registry
+            .register_model_type("custom_text", registration.class)
+            .is_err()
+    );
+    registry.register(registration)?;
+    assert!(registry.register(registration).is_err());
+    registry.register_model_type("custom_text", "CustomTokenizerFast")?;
+    assert!(
+        registry
+            .register_model_type("custom_text", "BertTokenizer")
+            .is_err()
+    );
+
+    let source = ModelSource::Local(path.to_owned());
+    let tokenizer = AutoTokenizer::from_source_with_registry(&source, &registry)?;
+    let expected = [2, 5, 3];
+    assert_eq!(
+        tokenizer
+            .encode("HELLO", None, Default::default())?
+            .get_ids(),
+        expected
+    );
+
+    // An explicit class works with no model mapping. Saving serializes the
+    // full pipeline so the default loader needs neither custom registration.
+    fs::write(path.join("config.json"), r#"{"model_type":"unregistered"}"#)?;
+    fs::write(
+        path.join("tokenizer_config.json"),
+        r#"{"tokenizer_class":"CustomTokenizerFast"}"#,
+    )?;
+    let tokenizer = AutoTokenizer::from_pretrained_with_registry(path, &registry)?;
+    assert_eq!(
+        tokenizer
+            .encode("HELLO", None, Default::default())?
+            .get_ids(),
+        expected
+    );
+    tokenizer.save_pretrained(path)?;
+    assert_eq!(
+        AutoTokenizer::from_pretrained(path)?
+            .encode("HELLO", None, Default::default())?
+            .get_ids(),
+        expected
+    );
+    Ok(())
+}

@@ -6,11 +6,11 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use tokenizers::{AddedToken, Tokenizer, pre_tokenizers::byte_level::ByteLevel};
 
-use crate::transformers::tokenization_utils::{TokenizerFamily, special_token, tokenizer_error};
+use crate::transformers::models::auto::TokenizerRegistration;
+use crate::transformers::tokenization_utils::{special_token, tokenizer_error};
 
-pub(in crate::transformers::models) const FAMILY: TokenizerFamily = TokenizerFamily {
+pub(in crate::transformers::models) const FAMILY: TokenizerRegistration = TokenizerRegistration {
     class: "GPT2Tokenizer",
-    model_types: &["gpt2", "gpt_neo", "gptj", "codegen", "opt", "phi"],
     assets: &["vocab.json", "merges.txt"],
     default_pad_token: None,
     load: |directory, settings, specials| {

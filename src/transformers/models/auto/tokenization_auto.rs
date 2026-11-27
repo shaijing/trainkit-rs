@@ -9,9 +9,9 @@ use tokenizers::{
     EncodeInput, PaddingParams, PaddingStrategy, PostProcessor, Tokenizer, TruncationParams,
 };
 
-use crate::transformers::tokenization_utils::{TokenizerFamily, special_token, tokenizer_error};
+use crate::transformers::tokenization_utils::{special_token, tokenizer_error};
 
-use super::super::{bert::tokenization_bert, gpt2::tokenization_gpt2};
+use super::tokenizer_registry::{TokenizerRegistry, builtin_tokenizers};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum TokenizerPadding {
@@ -53,9 +53,15 @@ pub struct AutoTokenizer {
 }
 
 impl AutoTokenizer {
-    /// Loads a local tokenizer.json or constructs BERT WordPiece / GPT-2 BPE
-    /// from their original vocabulary files.
+    /// Loads a local tokenizer.json or selects a registered legacy loader.
     pub fn from_pretrained(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_pretrained_with_registry(path, builtin_tokenizers())
+    }
+
+    pub fn from_pretrained_with_registry(
+        path: impl AsRef<Path>,
+        registry: &TokenizerRegistry,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let (directory, json) = if path.is_dir() {
             (path, path.join("tokenizer.json"))
@@ -72,16 +78,25 @@ impl AutoTokenizer {
         let class = settings
             .get("tokenizer_class")
             .and_then(Value::as_str)
-            .or_else(|| config.get("tokenizer_class").and_then(Value::as_str));
-        let model_type = config.get("model_type").and_then(Value::as_str);
-        let mapped = family_for_metadata(class, model_type);
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                config
+                    .get("tokenizer_class")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+            });
+        let model_type = config
+            .get("model_type")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        let mapped = registry.lookup(class, model_type);
         let (mut tokenizer, family) = if json.is_file() || !path.is_dir() {
             let tokenizer = Tokenizer::from_file(&json)
                 .map_err(tokenizer_error)
                 .with_context(|| format!("loading {}", json.display()))?;
             (tokenizer, mapped)
         } else {
-            let family = resolve_legacy_family(directory, class, model_type, mapped)?;
+            let family = registry.resolve_legacy(directory, class, model_type, mapped)?;
             let tokenizer = (family.load)(directory, &settings, &specials).with_context(|| {
                 format!(
                     "loading {} tokenizer from {}",
@@ -129,8 +144,19 @@ impl AutoTokenizer {
     }
 
     pub fn from_source(source: &super::ModelSource) -> Result<Self> {
+        Self::from_source_with_registry(source, builtin_tokenizers())
+    }
+
+    pub fn from_source_with_registry(
+        source: &super::ModelSource,
+        registry: &TokenizerRegistry,
+    ) -> Result<Self> {
+        // Local snapshots may contain custom vocabulary files unknown to the Hub asset resolver.
+        if let super::ModelSource::Local(path) = source {
+            return Self::from_pretrained_with_registry(path, registry);
+        }
         let snapshot = source.resolve(super::SnapshotAssets::Tokenizer)?;
-        Self::from_pretrained(snapshot.directory)
+        Self::from_pretrained_with_registry(snapshot.directory, registry)
     }
 
     /// Writes serialized tokenizer assets with padding metadata and truncation direction.
@@ -290,63 +316,4 @@ fn metadata(path: &Path) -> Result<Value> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
-}
-
-static LEGACY_FAMILIES: &[TokenizerFamily] =
-    &[tokenization_bert::FAMILY, tokenization_gpt2::FAMILY];
-
-fn family_for_metadata(
-    class: Option<&str>,
-    model_type: Option<&str>,
-) -> Option<&'static TokenizerFamily> {
-    let class = class.map(|name| name.strip_suffix("Fast").unwrap_or(name));
-    LEGACY_FAMILIES
-        .iter()
-        .find(|family| Some(family.class) == class)
-        .or_else(|| {
-            LEGACY_FAMILIES
-                .iter()
-                .find(|family| model_type.is_some_and(|name| family.model_types.contains(&name)))
-        })
-}
-
-fn resolve_legacy_family(
-    directory: &Path,
-    class: Option<&str>,
-    model_type: Option<&str>,
-    mapped: Option<&'static TokenizerFamily>,
-) -> Result<&'static TokenizerFamily> {
-    let present = |family: &TokenizerFamily| {
-        family
-            .assets
-            .iter()
-            .all(|file| directory.join(file).is_file())
-    };
-    if let Some(family) = mapped {
-        ensure!(
-            present(family),
-            "{} requires {} in {}",
-            family.class,
-            family.assets.join(", "),
-            directory.display()
-        );
-        return Ok(family);
-    }
-
-    if class.is_none_or(str::is_empty) && model_type.is_none_or(str::is_empty) {
-        let mut candidates = LEGACY_FAMILIES.iter().filter(|family| present(family));
-        if let Some(family) = candidates.next() {
-            ensure!(
-                candidates.next().is_none(),
-                "ambiguous legacy tokenizer assets in {}; set tokenizer_class or model_type",
-                directory.display()
-            );
-            return Ok(family);
-        }
-    }
-
-    anyhow::bail!(
-        "no supported local tokenizer assets in {} for tokenizer_class {class:?} and model_type {model_type:?}",
-        directory.display(),
-    )
 }

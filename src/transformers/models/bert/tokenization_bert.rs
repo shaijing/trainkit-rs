@@ -10,11 +10,11 @@ use tokenizers::{
     processors::bert::BertProcessing,
 };
 
-use crate::transformers::tokenization_utils::{TokenizerFamily, special_token, tokenizer_error};
+use crate::transformers::models::auto::TokenizerRegistration;
+use crate::transformers::tokenization_utils::{special_token, tokenizer_error};
 
-pub(in crate::transformers::models) const FAMILY: TokenizerFamily = TokenizerFamily {
+pub(in crate::transformers::models) const FAMILY: TokenizerRegistration = TokenizerRegistration {
     class: "BertTokenizer",
-    model_types: &["bert", "distilbert", "electra", "convbert", "layoutlm"],
     assets: &["vocab.txt"],
     default_pad_token: Some("[PAD]"),
     load: |directory, settings, specials| {
