@@ -5,7 +5,7 @@ use tch::{Tensor, nn, no_grad};
 
 use super::super::foreach;
 use super::checkpoint::{CheckpointState, MomentumMetadata};
-use super::{Optimizer, foreach_enabled, validate_new_params, var_store_groups};
+use super::{Optimizer, foreach_enabled, fused, validate_new_params, var_store_groups};
 
 /// Options for one SGD parameter group.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -18,6 +18,9 @@ pub struct SgdConfig {
     pub maximize: bool,
     /// `Some(true)` enables foreach, `Some(false)` disables it, and `None` selects it on CUDA.
     pub foreach: Option<bool>,
+    /// Use ATen fused updates where supported, with the normal foreach setting as fallback.
+    #[serde(default)]
+    pub fused: bool,
 }
 
 impl Default for SgdConfig {
@@ -30,6 +33,7 @@ impl Default for SgdConfig {
             nesterov: false,
             maximize: false,
             foreach: None,
+            fused: false,
         }
     }
 }
@@ -164,6 +168,13 @@ impl Sgd {
         }
     }
 
+    /// Changes the fused setting for every existing parameter group.
+    pub fn set_fused(&mut self, enabled: bool) {
+        for group in &mut self.groups {
+            group.config.fused = enabled;
+        }
+    }
+
     pub fn backward_step(&mut self, loss: &Tensor) -> Result<()> {
         self.zero_grad();
         loss.f_backward()?;
@@ -181,11 +192,25 @@ impl Sgd {
             }
             for group in &mut self.groups {
                 let mut batches = HashMap::<_, Vec<_>>::new();
+                let mut fused_batches = HashMap::<_, Vec<_>>::new();
                 for param in &mut group.params {
                     let grad = param.tensor.grad();
                     if param.tensor.requires_grad() && grad.defined() {
                         let device = param.tensor.device();
-                        if foreach_enabled(group.config.foreach, device) {
+                        if group.config.fused
+                            && fused::eligible(&param.tensor, &grad)
+                            && param
+                                .momentum_buffer
+                                .as_ref()
+                                .is_none_or(Tensor::is_contiguous)
+                        {
+                            let first_step =
+                                group.config.momentum != 0.0 && param.momentum_buffer.is_none();
+                            fused_batches
+                                .entry((device, param.tensor.kind(), first_step))
+                                .or_default()
+                                .push((param, grad));
+                        } else if foreach_enabled(group.config.foreach, device) {
                             batches
                                 .entry((device, param.tensor.kind()))
                                 .or_default()
@@ -195,6 +220,9 @@ impl Sgd {
                         }
                     }
                 }
+                for ((_, _, first_step), batch) in fused_batches {
+                    update_fused(batch, group.config, first_step)?;
+                }
                 for batch in batches.into_values() {
                     update_foreach(batch, group.config)?;
                 }
@@ -202,6 +230,33 @@ impl Sgd {
             Ok(())
         })
     }
+}
+
+fn update_fused(
+    batch: Vec<(&mut Parameter, Tensor)>,
+    config: SgdConfig,
+    first_step: bool,
+) -> Result<()> {
+    let (parameters, grads): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+    let tensors: Vec<_> = parameters
+        .iter()
+        .map(|param| param.tensor.shallow_clone())
+        .collect();
+    let mut buffers = Vec::new();
+    if config.momentum != 0.0 {
+        buffers.reserve(parameters.len());
+        for param in &parameters {
+            buffers.push(match &param.momentum_buffer {
+                Some(buffer) => buffer.shallow_clone(),
+                None => param.tensor.f_empty_like()?,
+            });
+        }
+    }
+    fused::sgd(&tensors, &grads, &buffers, config, first_step)?;
+    for (param, buffer) in parameters.into_iter().zip(buffers) {
+        param.momentum_buffer = Some(buffer);
+    }
+    Ok(())
 }
 
 fn update_foreach(batch: Vec<(&mut Parameter, Tensor)>, config: SgdConfig) -> Result<()> {
@@ -452,15 +507,17 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn foreach_sgd_batches_existing_and_first_momentum_updates() -> Result<()> {
-        check_foreach_batch(Device::Cpu)?;
+    fn batched_sgd_handles_existing_and_first_momentum_updates() -> Result<()> {
+        check_batch(Device::Cpu, false)?;
+        check_batch(Device::Cpu, true)?;
         if tch::Cuda::is_available() {
-            check_foreach_batch(Device::Cuda(0))?;
+            check_batch(Device::Cuda(0), false)?;
+            check_batch(Device::Cuda(0), true)?;
         }
         Ok(())
     }
 
-    fn check_foreach_batch(device: Device) -> Result<()> {
+    fn check_batch(device: Device, fused: bool) -> Result<()> {
         let scalar = |value: f64| -> Result<Tensor> {
             Ok(Tensor::f_full([], value, (Kind::Double, device))?.set_requires_grad(true))
         };
@@ -471,6 +528,7 @@ mod tests {
             momentum: 0.5,
             dampening: 0.25,
             foreach: (device == Device::Cpu).then_some(true),
+            fused,
             ..Default::default()
         };
         let mut optimizer = Sgd::new([first.shallow_clone(), second.shallow_clone()], config)?;

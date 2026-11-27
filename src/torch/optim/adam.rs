@@ -7,7 +7,7 @@ use tch::{Tensor, nn, no_grad};
 
 use super::super::foreach;
 use super::checkpoint::{CheckpointState, next_tensor};
-use super::{Optimizer, foreach_enabled, validate_new_params, var_store_groups};
+use super::{Optimizer, foreach_enabled, fused, validate_new_params, var_store_groups};
 
 pub type Adam = AdamOptimizer<false>;
 pub type AdamConfig = AdamOptions<false>;
@@ -28,6 +28,9 @@ pub struct AdamOptions<const DECOUPLED: bool> {
     pub maximize: bool,
     /// `Some(true)` enables foreach, `Some(false)` disables it, and `None` selects it on CUDA.
     pub foreach: Option<bool>,
+    /// Use ATen fused updates where supported, with the normal foreach setting as fallback.
+    #[serde(default)]
+    pub fused: bool,
 }
 
 impl<const DECOUPLED: bool> Default for AdamOptions<DECOUPLED> {
@@ -40,6 +43,7 @@ impl<const DECOUPLED: bool> Default for AdamOptions<DECOUPLED> {
             amsgrad: false,
             maximize: false,
             foreach: None,
+            fused: false,
         }
     }
 }
@@ -231,6 +235,13 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
         }
     }
 
+    /// Changes the fused setting for every existing parameter group.
+    pub fn set_fused(&mut self, enabled: bool) {
+        for group in &mut self.groups {
+            group.config.fused = enabled;
+        }
+    }
+
     pub fn backward_step(&mut self, loss: &Tensor) -> Result<()> {
         self.zero_grad();
         loss.f_backward()?;
@@ -260,10 +271,16 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
             let mut gradients = gradients.into_iter();
             for group in &mut self.groups {
                 let mut batches = HashMap::<_, Vec<_>>::new();
+                let mut fused_batches = HashMap::<_, Vec<_>>::new();
                 for (param, gradient) in group.params.iter_mut().zip(gradients.by_ref()) {
                     if let Some(gradient) = gradient {
                         let device = param.tensor.device();
-                        if foreach_enabled(group.config.foreach, device) {
+                        if group.config.fused && param.fused_eligible(&gradient) {
+                            fused_batches
+                                .entry((device, param.tensor.kind()))
+                                .or_default()
+                                .push((param, gradient));
+                        } else if foreach_enabled(group.config.foreach, device) {
                             batches
                                 .entry((device, param.tensor.kind()))
                                 .or_default()
@@ -273,6 +290,9 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
                         }
                     }
                 }
+                for batch in fused_batches.into_values() {
+                    update_fused(batch, group.config)?;
+                }
                 for batch in batches.into_values() {
                     update_foreach(batch, group.config)?;
                 }
@@ -280,6 +300,58 @@ impl<const DECOUPLED: bool> AdamOptimizer<DECOUPLED> {
             Ok(())
         })
     }
+}
+
+fn update_fused<const DECOUPLED: bool>(
+    batch: Vec<(&mut Parameter, Tensor)>,
+    config: AdamOptions<DECOUPLED>,
+) -> Result<()> {
+    let (parameters, grads): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+    let count = parameters.len();
+    let mut tensors = Vec::with_capacity(count);
+    let mut states = Vec::with_capacity(count);
+    let mut means = Vec::with_capacity(count);
+    let mut variances = Vec::with_capacity(count);
+    let mut maxima = Vec::new();
+
+    for param in &parameters {
+        let state = match &param.state {
+            Some(state) => AdamParameterState {
+                step: state.step + 1,
+                exp_avg: state.exp_avg.shallow_clone(),
+                exp_avg_sq: state.exp_avg_sq.shallow_clone(),
+                max_exp_avg_sq: state.max_exp_avg_sq.as_ref().map(Tensor::shallow_clone),
+            },
+            None => AdamParameterState {
+                step: 1,
+                exp_avg: param.tensor.f_zeros_like()?,
+                exp_avg_sq: param.tensor.f_zeros_like()?,
+                max_exp_avg_sq: config
+                    .amsgrad
+                    .then(|| param.tensor.f_zeros_like())
+                    .transpose()?,
+            },
+        };
+        tensors.push(param.tensor.shallow_clone());
+        means.push(state.exp_avg.shallow_clone());
+        variances.push(state.exp_avg_sq.shallow_clone());
+        maxima.extend(state.max_exp_avg_sq.as_ref().map(Tensor::shallow_clone));
+        states.push(state);
+    }
+
+    // ATen reads the incremented step for bias correction. Keep exact u64
+    // counters in optimizer state and transfer the batch of FP32 inputs once.
+    let steps: Vec<_> = states.iter().map(|state| state.step as f32).collect();
+    let steps = Tensor::f_from_slice(&steps)?
+        .f_to_device(tensors[0].device())?
+        .f_unbind(0)?;
+    fused::adam(
+        &tensors, &grads, &means, &variances, &maxima, &steps, config,
+    )?;
+    for (param, state) in parameters.into_iter().zip(states) {
+        param.state = Some(state);
+    }
+    Ok(())
 }
 
 fn update_foreach<const DECOUPLED: bool>(
@@ -357,6 +429,20 @@ fn update_foreach<const DECOUPLED: bool>(
 }
 
 impl Parameter {
+    fn fused_eligible(&self, grad: &Tensor) -> bool {
+        fused::eligible(&self.tensor, grad)
+            && self.state.as_ref().is_none_or(|state| {
+                // Every integer up to 2^24 fits in the kernel's FP32 step scalar.
+                state.step < (1 << 24)
+                    && state.exp_avg.is_contiguous()
+                    && state.exp_avg_sq.is_contiguous()
+                    && state
+                        .max_exp_avg_sq
+                        .as_ref()
+                        .is_none_or(Tensor::is_contiguous)
+            })
+    }
+
     fn update<const DECOUPLED: bool>(
         &mut self,
         mut grad: Tensor,
@@ -385,7 +471,7 @@ impl Parameter {
                 .and_then(|state| state.max_exp_avg_sq.as_ref())
             {
                 Some(maximum) => Some(maximum.f_maximum(&exp_avg_sq)?),
-                None => Some(exp_avg_sq.shallow_clone()),
+                None => Some(exp_avg_sq.f_detach_copy()?),
             }
         } else {
             None
@@ -578,15 +664,16 @@ mod tests {
     use super::*;
     use tch::{Device, Kind};
 
-    fn scalar(value: f64) -> Result<Tensor> {
-        Ok(Tensor::f_full([], value, (Kind::Double, Device::Cpu))?.set_requires_grad(true))
-    }
-
     fn check_reference<const DECOUPLED: bool>(
         expected: [f64; 3],
         moments: [f64; 3],
         foreach: bool,
+        fused: bool,
+        device: Device,
     ) -> Result<()> {
+        let scalar = |value| -> Result<Tensor> {
+            Ok(Tensor::f_full([], value, (Kind::Double, device))?.set_requires_grad(true))
+        };
         let param = scalar(2.0)?;
         let unused = scalar(3.0)?;
         let mut optimizer = AdamOptimizer::new(
@@ -599,6 +686,7 @@ mod tests {
                 amsgrad: true,
                 maximize: true,
                 foreach: Some(foreach),
+                fused,
             },
         )?;
         for (gradient, expected) in [3.0, -0.5].into_iter().zip(expected) {
@@ -616,6 +704,8 @@ mod tests {
             restored.state_dict()?.groups[0].config.foreach,
             Some(foreach)
         );
+        assert_eq!(restored.state_dict()?.groups[0].config.fused, fused);
+        restored.set_fused(false);
         restored.set_foreach(Some(!foreach));
         let loss = restored.step(Some(&mut || Ok(restored_param.f_mul_scalar(0.25)?)))?;
         assert!(!loss.unwrap().requires_grad());
@@ -640,9 +730,19 @@ mod tests {
         Ok(())
     }
 
+    fn reference_modes() -> impl Iterator<Item = (bool, bool, Device)> {
+        [
+            (false, false, Device::Cpu),
+            (true, false, Device::Cpu),
+            (false, true, Device::Cpu),
+        ]
+        .into_iter()
+        .chain(tch::Cuda::is_available().then_some((false, true, Device::Cuda(0))))
+    }
+
     #[test]
     fn adam_matches_pytorch_and_resumes() -> Result<()> {
-        for foreach in [false, true] {
+        for (foreach, fused, device) in reference_modes() {
             check_reference::<false>(
                 [2.099616858237548, 2.112443752110323, 2.1130268790327027],
                 [
@@ -651,6 +751,8 @@ mod tests {
                     1.6900000000000002,
                 ],
                 foreach,
+                fused,
+                device,
             )?;
         }
         Ok(())
@@ -659,26 +761,30 @@ mod tests {
     #[test]
     fn adamw_matches_pytorch_and_resumes() -> Result<()> {
         assert_eq!(AdamWConfig::default().weight_decay, 0.01);
-        for foreach in [false, true] {
+        for (foreach, fused, device) in reference_modes() {
             check_reference::<true>(
                 [2.0596677740863787, 2.0477425948680557, 2.0284023311918338],
                 [-0.375, 1.328125, 2.25],
                 foreach,
+                fused,
+                device,
             )?;
         }
         Ok(())
     }
 
     #[test]
-    fn foreach_adam_uses_each_parameters_step_for_bias_correction() -> Result<()> {
-        check_foreach_batch(Device::Cpu)?;
+    fn batched_adam_uses_each_parameters_step_for_bias_correction() -> Result<()> {
+        check_batch(Device::Cpu, false)?;
+        check_batch(Device::Cpu, true)?;
         if tch::Cuda::is_available() {
-            check_foreach_batch(Device::Cuda(0))?;
+            check_batch(Device::Cuda(0), false)?;
+            check_batch(Device::Cuda(0), true)?;
         }
         Ok(())
     }
 
-    fn check_foreach_batch(device: Device) -> Result<()> {
+    fn check_batch(device: Device, fused: bool) -> Result<()> {
         let scalar = |value: f64| -> Result<Tensor> {
             Ok(Tensor::f_full([], value, (Kind::Double, device))?.set_requires_grad(true))
         };
@@ -686,6 +792,7 @@ mod tests {
         let second = scalar(3.0)?;
         let config = AdamConfig {
             foreach: (device == Device::Cpu).then_some(true),
+            fused,
             ..Default::default()
         };
         let mut optimizer = Adam::new([first.shallow_clone(), second.shallow_clone()], config)?;
@@ -702,6 +809,7 @@ mod tests {
         )?;
         reference.load_state_dict(&optimizer.state_dict()?)?;
         reference.set_foreach(Some(false));
+        reference.set_fused(false);
         for (optimizer, first, second) in [
             (&mut optimizer, &first, &second),
             (&mut reference, &first_reference, &second_reference),

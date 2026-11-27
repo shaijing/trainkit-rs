@@ -13,6 +13,8 @@ fn main() {
     let cuda_bridge = "cpp/torch/cuda/bridge.cpp";
     println!("cargo:rerun-if-changed={cuda_bridge}");
     println!("cargo:rerun-if-changed=cpp/torch/cuda/stream.h");
+    let fused_optim = "cpp/torch/optim/fused.cpp";
+    println!("cargo:rerun-if-changed={fused_optim}");
     let flash_bridge = "cpp/torch/kernels/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
@@ -46,6 +48,7 @@ fn main() {
         .file(amp_unscale_source)
         .file(foreach_api)
         .file(cuda_bridge)
+        .file(fused_optim)
         .file(flash_bridge);
     for include in torch {
         build.flag("-isystem").flag(include);

@@ -296,14 +296,16 @@ mod tests {
 
     #[test]
     fn scales_skips_and_resumes_training() -> Result<()> {
-        check_training(Device::Cpu)?;
-        if tch::Cuda::is_available() {
-            check_training(Device::Cuda(0))?;
+        for fused in [false, true] {
+            check_training(Device::Cpu, fused)?;
+            if tch::Cuda::is_available() {
+                check_training(Device::Cuda(0), fused)?;
+            }
         }
         Ok(())
     }
 
-    fn check_training(device: Device) -> Result<()> {
+    fn check_training(device: Device, fused: bool) -> Result<()> {
         let config = GradScalerConfig {
             init_scale: 8.0,
             growth_interval: 2,
@@ -316,6 +318,7 @@ mod tests {
             [left.shallow_clone(), right.shallow_clone()],
             SgdConfig {
                 lr: 0.25,
+                fused,
                 ..Default::default()
             },
         )?;
