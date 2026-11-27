@@ -219,12 +219,18 @@ fn check_long_decode(
                 sm_margin: 0,
             },
         )?;
-        if splits == 0 && stream.context().compute_capability()? == (8, 9) && plan.num_splits() > 2
+        if splits == 1 {
+            ensure!(
+                plan.num_splits() == 1 && plan.splits_per_sequence() == [1, 1],
+                "single-split decode must keep its visible split metadata"
+            );
+        }
+        if splits != 1 && stream.context().compute_capability()? == (8, 9) && plan.num_splits() > 2
         {
             let effective = plan.splits_per_sequence();
             ensure!(
                 effective[0] == plan.num_splits() && effective[1] < effective[0],
-                "auto split should use the long sequence's budget and cap the shorter sequence"
+                "split scheduling should use the long sequence's budget and cap the shorter sequence"
             );
         }
         for _ in 0..2 {

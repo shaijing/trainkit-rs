@@ -26,7 +26,9 @@ const L2_SPLIT_BUDGET: u64 = 50 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScheduleOptions {
-    /// None or zero selects the SM8x occupancy heuristic.
+    /// None or zero selects the SM8x occupancy heuristic. Explicit values
+    /// bound the exposed splits. A single exposed split may use private
+    /// reductions for long-cache decode.
     pub num_splits: Option<u32>,
     /// SMs set aside for other work. Must leave at least one SM available.
     pub sm_margin: u32,
@@ -176,7 +178,7 @@ impl SchedulerMetadata {
     /// Dense partials use [split, B, H, S, D] and [split, B, H, S].
     /// Packed Q uses [split, H, total_q, D] and [split, H, total_q].
     pub fn partial_elements(&self) -> Option<[usize; 2]> {
-        (!self.workspace.partial_lse.is_empty()).then(|| {
+        (self.splits > 1 && !self.workspace.partial_lse.is_empty()).then(|| {
             [
                 self.workspace.partial_output.len(),
                 self.workspace.partial_lse.len(),
@@ -494,7 +496,7 @@ pub(crate) fn prepare(
         "incorrect sequence count"
     );
     let empty_kv = problem.global_empty_kv != 0;
-    let splits = if empty_kv {
+    let public_splits = if empty_kv {
         1
     } else if requested != 0 {
         requested
@@ -510,30 +512,39 @@ pub(crate) fn prepare(
     let mut geometry = forward_geometry(
         problem,
         group,
-        varlen && splits > 1,
+        varlen && public_splits > 1,
         append_kv,
         stream.context().compute_capability()? == (8, 9),
     );
     let local = local_mask(problem);
-    // Q1 decode has few independent head groups. Keep the auto split
-    // budget available to long sequences and divide their K blocks evenly.
-    let balance_splits = geometry.flags & DECODE_WIDE_KV != 0
+    // Q1 decode has few independent head groups. Keep the available split
+    // budget for long sequences and divide their K blocks evenly.
+    let parallel_decode = geometry.flags & DECODE_WIDE_KV != 0
         && varlen
-        && requested == 0
-        && splits > 1
+        && !empty_kv
         && !append_kv
         && !local
         && problem.max_seqlen_q == 1
         && problem.max_seqlen_k >= 4096
         && u64::from(heads) * u64::from(problem.batch_size) <= u64::from(sms)
         && sequences.len() <= VARLEN_BATCHES_PER_PREPARE_CTA;
+    // An explicitly unsplit API still exposes no partials. For these
+    // low-occupancy plans, use private K partitions to compute its O/LSE.
+    let splits = if parallel_decode && requested == 1 {
+        // Keep enough K work per CTA to amortize staging and reduction.
+        // A 512-token target outperformed the uncapped auto budget on SM89.
+        automatic_splits(problem, sms, varlen, append_kv).min(problem.max_seqlen_k.div_ceil(512))
+    } else {
+        public_splits
+    };
+    let balance_splits = parallel_decode && splits > 1;
     if balance_splits {
         geometry.flags |= DECODE_BALANCED_SPLITS;
     }
-    // Page-sized multiples of the physical stage benefit from stage-aligned
-    // splits. Offsets from left padding still use the cross-page copy path.
+    // Stage-aligned splits keep aligned pages intact and balance explicit
+    // dense requests. Left padding still uses the cross-page copy path.
     let logical_n = if balance_splits
-        && problem.page_size != 0
+        && (problem.page_size != 0 || requested != 0)
         && problem.page_size.is_multiple_of(DECODE_KEY_STAGE)
     {
         DECODE_KEY_STAGE
@@ -555,7 +566,7 @@ pub(crate) fn prepare(
     let persistent = !indexed_decode
         && !empty_kv
         && ((!varlen && problem.causal != 0) || (varlen && splits > 1));
-    let (mut order, split_counts): (Vec<_>, Vec<_>) = sequences
+    let (mut order, mut split_counts): (Vec<_>, Vec<_>) = sequences
         .iter()
         .enumerate()
         .map(|(batch, seq)| {
@@ -681,6 +692,9 @@ pub(crate) fn prepare(
 
     let batch_order = DeviceBuffer::from_host(stream, &batch_order)?;
     let device_split_counts = DeviceBuffer::from_host(stream, &split_counts)?;
+    if public_splits == 1 && splits > 1 {
+        split_counts.fill(1);
+    }
     let semaphore = DeviceBuffer::zeroed(stream, usize::from(persistent))?;
     let partial_output = DeviceBuffer::zeroed(stream, partial_values)?;
     let partial_lse = DeviceBuffer::zeroed(stream, partial_rows)?;
@@ -713,7 +727,7 @@ pub(crate) fn prepare(
         submission: Mutex::new(()),
         grid,
         split_counts,
-        splits,
+        splits: public_splits,
         combine_rows_per_batch,
         persistent,
         geometry,
