@@ -409,6 +409,15 @@ impl MultiheadAttention {
         Ok(MultiheadAttentionOutput { output, weights })
     }
 
+    /// Runs the packed Q/K/V projection as one linear operation, for model
+    /// paths that supply their own attention kernel.
+    pub(crate) fn f_project_packed(&self, input: &Tensor) -> Result<Tensor> {
+        let Projections::Packed(weight) = &self.projections else {
+            anyhow::bail!("attention uses separate Q/K/V projections");
+        };
+        Ok(input.f_linear(weight, self.in_proj_bias.as_ref())?)
+    }
+
     pub(super) fn reset_matrices(&mut self) -> Result<()> {
         match &mut self.projections {
             Projections::Packed(weight) => reset_matrix(weight)?,

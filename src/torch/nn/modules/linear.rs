@@ -36,12 +36,30 @@ impl Bilinear {
     }
 }
 
-pub(super) fn xavier(input: i64, output: i64) -> nn::Init {
+pub(crate) fn xavier(input: i64, output: i64) -> nn::Init {
     let bound = (6.0 / (input as f64 + output as f64)).sqrt();
     nn::Init::Uniform {
         lo: -bound,
         up: bound,
     }
+}
+
+pub(crate) fn xavier_linear(
+    path: nn::Path<'_>,
+    input: i64,
+    output: i64,
+    bias: nn::Init,
+) -> nn::Linear {
+    nn::linear(
+        path,
+        input,
+        output,
+        nn::LinearConfig {
+            ws_init: xavier(input, output),
+            bs_init: Some(bias),
+            bias: true,
+        },
+    )
 }
 
 pub(super) fn reset_matrix(matrix: &mut Tensor) -> Result<()> {

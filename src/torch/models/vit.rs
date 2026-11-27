@@ -1,6 +1,11 @@
 use tch::{Kind, Tensor, nn, nn::ModuleT, no_grad};
 
 use crate::torch::kernels::flash_attention::{flash_attn, flash_attn_qkv_packed};
+use crate::torch::nn::attention::{SdpaOptions, scaled_dot_product_attention};
+use crate::torch::nn::modules::linear::{xavier, xavier_linear};
+use crate::torch::nn::modules::{
+    Dropout, Flatten, Gelu, MultiheadAttention, MultiheadAttentionConfig, Softmax,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VitConfig {
@@ -29,27 +34,6 @@ impl Default for VitConfig {
             dropout: 0.1,
         }
     }
-}
-
-fn xavier(fan_in: i64, fan_out: i64) -> nn::Init {
-    let bound = (6.0 / (fan_in + fan_out) as f64).sqrt();
-    nn::Init::Uniform {
-        lo: -bound,
-        up: bound,
-    }
-}
-
-fn linear(path: nn::Path<'_>, input: i64, output: i64, bias: nn::Init) -> nn::Linear {
-    nn::linear(
-        path,
-        input,
-        output,
-        nn::LinearConfig {
-            ws_init: xavier(input, output),
-            bs_init: Some(bias),
-            bias: true,
-        },
-    )
 }
 
 fn layer_norm(path: nn::Path<'_>, dim: i64, eps: f64) -> nn::LayerNorm {
@@ -86,11 +70,7 @@ enum Attention {
         v: nn::Linear,
         out: nn::Linear,
     },
-    Packed {
-        weight: Tensor,
-        bias: Tensor,
-        out: nn::Linear,
-    },
+    Packed(MultiheadAttention),
 }
 
 impl Attention {
@@ -128,13 +108,17 @@ impl Attention {
                     let k = k.transpose(1, 2);
                     let v = v.transpose(1, 2);
                     let scores = q.matmul(&k.transpose(-2, -1)) / (head_dim as f64).sqrt();
-                    let weights = scores.softmax(-1, None).dropout(dropout, train);
+                    let weights = scores
+                        .apply(&Softmax { dim: -1 })
+                        .apply_t(&Dropout { p: dropout }, train);
                     merge_heads(weights.matmul(&v))
                 };
                 attended.apply(out)
             }
-            Self::Packed { weight, bias, out } => {
-                let projection = input.linear(weight, Some(bias));
+            Self::Packed(attention) => {
+                let projection = attention
+                    .f_project_packed(input)
+                    .expect("ViT packed projection");
                 let attended = if flash_supported(&projection) {
                     let qkv = projection.unflatten(-1, [3, heads, head_dim]);
                     let (output, _) =
@@ -143,22 +127,19 @@ impl Attention {
                     output.view([batch, tokens, dim])
                 } else {
                     let qkv = projection.chunk(3, -1);
-                    let attended = Tensor::scaled_dot_product_attention(
+                    let attended = scaled_dot_product_attention(
                         &split_heads(qkv[0].shallow_clone()).transpose(1, 2),
                         &split_heads(qkv[1].shallow_clone()).transpose(1, 2),
                         &split_heads(qkv[2].shallow_clone()).transpose(1, 2),
-                        None::<&Tensor>,
-                        0.0,
-                        false,
-                        None,
-                        false,
-                    );
+                        SdpaOptions::default(),
+                    )
+                    .expect("ViT packed attention");
                     merge_heads(attended)
                 };
-                attended.apply(out)
+                attended.apply(&attention.out_proj)
             }
         }
-        .dropout(dropout, train)
+        .apply_t(&Dropout { p: dropout }, train)
     }
 }
 
@@ -177,47 +158,41 @@ impl EncoderLayer {
         let zero = nn::Init::Const(0.0);
         if imagenet {
             let attn = &path / "self_attention";
-            let bound = 1.0 / (dim as f64).sqrt();
             let mlp_bias = nn::Init::Randn {
                 mean: 0.0,
                 stdev: 1e-6,
             };
             Self {
                 ln1: layer_norm(&path / "ln_1", dim, 1e-6),
-                attention: Attention::Packed {
-                    weight: attn.var("in_proj_weight", &[3 * dim, dim], xavier(dim, 3 * dim)),
-                    bias: attn.zeros("in_proj_bias", &[3 * dim]),
-                    out: nn::linear(
-                        &attn / "out_proj",
-                        dim,
-                        dim,
-                        nn::LinearConfig {
-                            ws_init: nn::Init::Uniform {
-                                lo: -bound,
-                                up: bound,
-                            },
-                            bs_init: Some(zero),
-                            bias: true,
+                attention: Attention::Packed(
+                    MultiheadAttention::new(
+                        &attn,
+                        MultiheadAttentionConfig {
+                            embed_dim: dim,
+                            num_heads: config.num_heads,
+                            batch_first: true,
+                            ..Default::default()
                         },
-                    ),
-                },
+                    )
+                    .expect("ViT packed attention configuration"),
+                ),
                 ln2: layer_norm(&path / "ln_2", dim, 1e-6),
-                fc1: linear(&path / "mlp" / "0", dim, config.mlp_dim, mlp_bias),
-                fc2: linear(&path / "mlp" / "3", config.mlp_dim, dim, mlp_bias),
+                fc1: xavier_linear(&path / "mlp" / "0", dim, config.mlp_dim, mlp_bias),
+                fc2: xavier_linear(&path / "mlp" / "3", config.mlp_dim, dim, mlp_bias),
             }
         } else {
             let attn = &path / "mhsa";
             Self {
                 ln1: layer_norm(&path / "ln1", dim, 1e-5),
                 attention: Attention::Separate {
-                    q: linear(&attn / "q_proj", dim, dim, zero),
-                    k: linear(&attn / "k_proj", dim, dim, zero),
-                    v: linear(&attn / "v_proj", dim, dim, zero),
-                    out: linear(&attn / "out_proj", dim, dim, zero),
+                    q: xavier_linear(&attn / "q_proj", dim, dim, zero),
+                    k: xavier_linear(&attn / "k_proj", dim, dim, zero),
+                    v: xavier_linear(&attn / "v_proj", dim, dim, zero),
+                    out: xavier_linear(&attn / "out_proj", dim, dim, zero),
                 },
                 ln2: layer_norm(&path / "ln2", dim, 1e-5),
-                fc1: linear(&path / "mlp" / "fc1", dim, config.mlp_dim, zero),
-                fc2: linear(&path / "mlp" / "fc2", config.mlp_dim, dim, zero),
+                fc1: xavier_linear(&path / "mlp" / "fc1", dim, config.mlp_dim, zero),
+                fc2: xavier_linear(&path / "mlp" / "fc2", config.mlp_dim, dim, zero),
             }
         }
     }
@@ -231,13 +206,14 @@ impl EncoderLayer {
                 train,
                 oxide,
             );
+        let dropout = Dropout { p: config.dropout };
         let y = x
             .apply(&self.ln2)
             .apply(&self.fc1)
-            .gelu("none")
-            .dropout(config.dropout, train)
+            .apply(&Gelu::default())
+            .apply_t(&dropout, train)
             .apply(&self.fc2)
-            .dropout(config.dropout, train);
+            .apply_t(&dropout, train);
         x + y
     }
 }
@@ -381,10 +357,20 @@ impl VisionTransformer {
             ],
             "unexpected ViT input shape"
         );
-        let patches = input.apply(&self.patch_embed).flatten(2, 3).transpose(1, 2);
+        let patches = input
+            .apply(&self.patch_embed)
+            .apply(&Flatten {
+                start_dim: 2,
+                end_dim: 3,
+            })
+            .transpose(1, 2);
         let class_token = self.class_token.expand([batch, -1, -1], false);
-        let mut tokens = (Tensor::cat(&[class_token, patches], 1) + &self.pos_embed)
-            .dropout(self.config.dropout, train);
+        let mut tokens = (Tensor::cat(&[class_token, patches], 1) + &self.pos_embed).apply_t(
+            &Dropout {
+                p: self.config.dropout,
+            },
+            train,
+        );
         for layer in &self.encoder_layers {
             tokens = layer.forward(&tokens, self.config, train, self.flash_attention);
         }

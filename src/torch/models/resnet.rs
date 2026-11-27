@@ -1,4 +1,6 @@
-use tch::{Tensor, nn};
+use tch::nn;
+
+use crate::torch::nn::modules::{AdaptiveAvgPool2d, Flatten, MaxPool2d, Relu};
 
 fn basic_block(path: nn::Path<'_>, input: i64, output: i64, stride: i64) -> nn::FuncT<'static> {
     let conv1 = conv(&path / "conv1", input, output, 3, stride, 1);
@@ -15,10 +17,10 @@ fn basic_block(path: nn::Path<'_>, input: i64, output: i64, stride: i64) -> nn::
         let ys = xs
             .apply(&conv1)
             .apply_t(&bn1, train)
-            .relu()
+            .apply(&Relu)
             .apply(&conv2)
             .apply_t(&bn2, train);
-        (ys + residual).relu()
+        (ys + residual).apply(&Relu)
     })
 }
 
@@ -42,13 +44,13 @@ fn bottleneck(path: nn::Path<'_>, input: i64, planes: i64, stride: i64) -> nn::F
         let ys = xs
             .apply(&conv1)
             .apply_t(&bn1, train)
-            .relu()
+            .apply(&Relu)
             .apply(&conv2)
             .apply_t(&bn2, train)
-            .relu()
+            .apply(&Relu)
             .apply(&conv3)
             .apply_t(&bn3, train);
-        (ys + residual).relu()
+        (ys + residual).apply(&Relu)
     })
 }
 
@@ -123,9 +125,12 @@ fn build_resnet(
             padding,
         ))
         .add(nn::batch_norm2d(path / "bn1", 64, Default::default()))
-        .add_fn(Tensor::relu);
+        .add(Relu);
     if let Stem::ImageNet = stem {
-        model = model.add_fn(|xs| xs.max_pool2d([3, 3], [2, 2], [1, 1], [1, 1], false));
+        let mut pool = MaxPool2d::new([3, 3]);
+        pool.config.stride = Some([2, 2]);
+        pool.config.padding = [1, 1];
+        model = model.add(pool);
     }
 
     type BlockBuilder = fn(nn::Path<'_>, i64, i64, i64) -> nn::FuncT<'static>;
@@ -144,7 +149,8 @@ fn build_resnet(
     }
 
     model
-        .add_fn(|xs| xs.adaptive_avg_pool2d([1, 1]).flat_view())
+        .add(AdaptiveAvgPool2d::new([1, 1]))
+        .add(Flatten::default())
         .add(nn::linear(
             path / "fc",
             input,
