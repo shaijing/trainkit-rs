@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | Attention | 低层 cuDNN / efficient forward、overrideable SDPA 等其余重载见下表 | [Rust Attention 接口](../../src/torch/nn/attention.rs)覆盖自动分派、后端查询、math、CPU Flash、CUDA Flash / cuDNN 直调、quantized Flash 两个前向重载，以及 efficient 前向和反向。Quantized Flash 需要 LibTorch 注册兼容实现，例如 FA3。 |
 | Fused 优化器 | `_fused_adagrad_` 和带 Tensor 学习率的 Adam、AdamW、SGD 重载 | Adam、AdamW、SGD 的标量学习率路径 |
-| 显式 Generator | `randperm.generator`、`rand_like.generator`、`randn_like.generator` 及 `generator_out` 重载 | 独立 Generator 的 `rand`、`randn` 和 `randint` |
+| 显式 Generator | `randint_like` 等其余显式 Generator 重载见下表 | 已支持 `randperm`、`rand_like`、`randn_like`，以及 `rand`、`randn`、`randint`、`randperm` 和两个 like 算子的 Generator out 重载。 [Rust Generator](../../src/torch/random.rs) |
 | 线代与稀疏 | `linalg_vector_norm`、`linalg_matrix_norm`、`linalg__powsum`、`_sparse_mm_reduce_impl_backward` 和 `_sparse_semi_structured_addmm` | 可按重载补齐 |
 | Foreach | 逐项核对 `Scalar`、`Tensor` 和 `out` 等重载 | 清单中有 147 条属于现有 foreach 桥接的算子家族 |
 
@@ -313,20 +313,20 @@
 | 7940 | `promote_types(ScalarType type1, ScalarType type2) -> ScalarType` |  |
 | 7786 | `qscheme(Tensor self) -> QScheme` |  |
 | 4711 | `rand.generator(SymInt[] size, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor` | 等效采样 |
-| 4721 | `rand.generator_out(SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` |  |
-| 4732 | `rand_like.generator(Tensor self, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` |  |
+| 4721 | `rand.generator_out(SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` | 同重载 |
+| 4732 | `rand_like.generator(Tensor self, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` | 同重载 |
 | 4743 | `randint.generator(SymInt high, SymInt[] size, *, Generator? generator, ScalarType? dtype=long, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor` |  |
-| 4763 | `randint.generator_out(SymInt high, SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` |  |
+| 4763 | `randint.generator_out(SymInt high, SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` | 同重载 |
 | 4753 | `randint.low_generator(SymInt low, SymInt high, SymInt[] size, *, Generator? generator, ScalarType? dtype=long, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor` | 等效采样 |
-| 4773 | `randint.low_generator_out(SymInt low, SymInt high, SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` |  |
+| 4773 | `randint.low_generator_out(SymInt low, SymInt high, SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` | 同重载 |
 | 4802 | `randint_like.Tensor_generator(Tensor self, Tensor high, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` |  |
 | 4786 | `randint_like.generator(Tensor self, SymInt high, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` |  |
 | 4818 | `randint_like.low_generator_dtype(Tensor self, SymInt low, SymInt high, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` |  |
 | 4831 | `randn.generator(SymInt[] size, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor` | 等效采样 |
-| 4839 | `randn.generator_out(SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` |  |
-| 4850 | `randn_like.generator(Tensor self, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` |  |
-| 4863 | `randperm.generator(SymInt n, *, Generator? generator, ScalarType? dtype=long, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor` |  |
-| 4873 | `randperm.generator_out(SymInt n, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` |  |
+| 4839 | `randn.generator_out(SymInt[] size, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` | 同重载 |
+| 4850 | `randn_like.generator(Tensor self, *, Generator? generator, ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor` | 同重载 |
+| 4863 | `randperm.generator(SymInt n, *, Generator? generator, ScalarType? dtype=long, Layout? layout=None, Device? device=None, bool? pin_memory=None) -> Tensor` | 同重载 |
+| 4873 | `randperm.generator_out(SymInt n, *, Generator? generator, Tensor(a!) out) -> Tensor(a!)` | 同重载 |
 | 13567 | `record_stream(Tensor(a!) self, Stream s) -> ()` | 同重载 |
 | 7929 | `result_type.Scalar(Tensor tensor, Scalar other) -> ScalarType` |  |
 | 7935 | `result_type.Scalar_Scalar(Scalar scalar1, Scalar scalar2) -> ScalarType` |  |
