@@ -1,26 +1,33 @@
-use std::{env, fs, path::PathBuf, process::Command, sync::Arc};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 
 use cc::compile_commands::{CompileCommandCollector, json_compilation_database};
 
+fn collect_cpp_sources(dir: &Path, sources: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_cpp_sources(&path, sources)?;
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "cpp") {
+            sources.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
-    let foreach_api = "cpp/torch/foreach/bridge.cpp";
-    println!("cargo:rerun-if-changed={foreach_api}");
-    println!("cargo:rerun-if-changed=cpp/torch/error.h");
-    let autocast_source = "cpp/torch/amp/autocast.cpp";
-    println!("cargo:rerun-if-changed={autocast_source}");
-    let amp_unscale_source = "cpp/torch/amp/unscale.cpp";
-    println!("cargo:rerun-if-changed={amp_unscale_source}");
-    let cuda_bridge = "cpp/torch/cuda/bridge.cpp";
-    println!("cargo:rerun-if-changed={cuda_bridge}");
-    println!("cargo:rerun-if-changed=cpp/torch/cuda/stream.h");
-    let fused_optim = "cpp/torch/optim/fused.cpp";
-    println!("cargo:rerun-if-changed={fused_optim}");
-    let inference_mode = "cpp/torch/autograd/inference_mode.cpp";
-    println!("cargo:rerun-if-changed={inference_mode}");
-    let backend_context = "cpp/torch/backends/context.cpp";
-    println!("cargo:rerun-if-changed={backend_context}");
-    let flash_bridge = "cpp/torch/kernels/flash_attention/bridge.cpp";
-    println!("cargo:rerun-if-changed={flash_bridge}");
+    let cpp_dir = Path::new("cpp/torch");
+    println!("cargo:rerun-if-changed={}", cpp_dir.display());
+    let mut sources = Vec::new();
+    collect_cpp_sources(cpp_dir, &mut sources).expect("discover C++ sources under cpp/torch");
+    sources.sort();
+
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
     let python = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(".venv/bin/python");
     println!("cargo:rerun-if-changed={}", python.display());
@@ -48,14 +55,7 @@ fn main() {
         .cpp(true)
         .std("c++20")
         .define("_GLIBCXX_USE_CXX11_ABI", abi)
-        .file(autocast_source)
-        .file(amp_unscale_source)
-        .file(foreach_api)
-        .file(cuda_bridge)
-        .file(fused_optim)
-        .file(inference_mode)
-        .file(backend_context)
-        .file(flash_bridge);
+        .files(sources);
     for include in torch {
         build.flag("-isystem").flag(include);
     }
