@@ -110,3 +110,11 @@ impl Gpt2Config {
         Ok(())
     }
 }
+
+impl crate::transformers::models::auto::ModelConfig for Gpt2Config {
+    const MODEL_TYPE: &'static str = "gpt2";
+
+    fn validate(&self) -> Result<()> {
+        Gpt2Config::validate(self)
+    }
+}

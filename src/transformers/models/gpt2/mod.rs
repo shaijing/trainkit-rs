@@ -4,12 +4,17 @@ mod config;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
 
 use crate::torch::kernels::flash_attention::{FlashAttentionOptions, flash_attn};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use tch::{Device, Kind, Reduction, Tensor, nn};
 
+use super::auto::{
+    BaseModel, BaseModelOutput, CausalLanguageModel, ModelInputs, checkpoint::load_safetensors,
+};
+
+pub use super::auto::{CausalLmInputs as Gpt2ForwardOptions, CausalLmOutput as Gpt2Output};
 pub use config::Gpt2Config;
 
 #[derive(Debug)]
@@ -147,82 +152,47 @@ impl Block {
     }
 }
 
-/// A causal language model with learned absolute positions and a tied output head by default.
+/// GPT-2 backbone with learned absolute positions.
 #[derive(Debug)]
-pub struct Gpt2LmHeadModel {
+pub struct Gpt2Model {
     config: Gpt2Config,
     wte: nn::Embedding,
     wpe: nn::Embedding,
     h: Vec<Block>,
     ln_f: nn::LayerNorm,
-    lm_head: Option<nn::Linear>,
     oxide: bool,
 }
 
-/// Optional inputs for the standard token-ID forward path.
-#[derive(Debug, Default)]
-pub struct Gpt2ForwardOptions<'a> {
-    /// [batch, sequence], with nonzero values denoting visible key tokens.
-    pub attention_mask: Option<&'a Tensor>,
-    /// [1, sequence] or [batch, sequence]. Defaults to positions starting at zero.
-    pub position_ids: Option<&'a Tensor>,
-    /// [batch, sequence], looked up in the token embedding table.
-    pub token_type_ids: Option<&'a Tensor>,
-    /// Unshifted [batch, sequence] labels. Use -100 for ignored targets.
-    pub labels: Option<&'a Tensor>,
-}
-
-#[derive(Debug)]
-pub struct Gpt2Output {
-    pub logits: Tensor,
-    pub loss: Option<Tensor>,
-}
-
-impl Gpt2LmHeadModel {
+impl Gpt2Model {
     pub fn new(path: &nn::Path<'_>, config: Gpt2Config) -> Result<Self> {
         config.validate()?;
-        let transformer = path / "transformer";
-        let weights = nn::Init::Randn {
-            mean: 0.0,
-            stdev: config.initializer_range,
-        };
         let embedding = nn::EmbeddingConfig {
-            ws_init: weights,
+            ws_init: nn::Init::Randn {
+                mean: 0.0,
+                stdev: config.initializer_range,
+            },
             ..Default::default()
         };
         let dim = config.n_embd;
-        let wte = nn::embedding(&transformer / "wte", config.vocab_size, dim, embedding);
-        let wpe = nn::embedding(&transformer / "wpe", config.n_positions, dim, embedding);
+        let wte = nn::embedding(path / "wte", config.vocab_size, dim, embedding);
+        let wpe = nn::embedding(path / "wpe", config.n_positions, dim, embedding);
         let h = (0..config.n_layer)
-            .map(|i| Block::new(&transformer / "h" / i, &config, i))
+            .map(|i| Block::new(path / "h" / i, &config, i))
             .collect();
         let ln_f = nn::layer_norm(
-            &transformer / "ln_f",
+            path / "ln_f",
             vec![dim],
             nn::LayerNormConfig {
                 eps: config.layer_norm_epsilon,
                 ..Default::default()
             },
         );
-        let lm_head = (!config.tie_word_embeddings).then(|| {
-            nn::linear(
-                path / "lm_head",
-                dim,
-                config.vocab_size,
-                nn::LinearConfig {
-                    ws_init: weights,
-                    bias: false,
-                    ..Default::default()
-                },
-            )
-        });
         Ok(Self {
             config,
             wte,
             wpe,
             h,
             ln_f,
-            lm_head,
             oxide: false,
         })
     }
@@ -231,76 +201,17 @@ impl Gpt2LmHeadModel {
         &self.config
     }
 
-    /// Use CUDA Oxide for supported low-precision causal attention calls.
-    pub fn with_flash_attention(mut self) -> Self {
-        self.oxide = true;
-        self
-    }
-
-    /// Load a local Hugging Face GPT-2 snapshot with config.json and model.safetensors.
-    ///
-    /// Accepts full causal-LM checkpoints and the original unprefixed GPT-2
-    /// checkpoint. Keep the returned VarStore to save, move or train the model.
-    pub fn from_pretrained(
-        directory: impl AsRef<Path>,
-        device: Device,
-    ) -> Result<(nn::VarStore, Self)> {
-        let directory = directory.as_ref();
-        let config = Gpt2Config::from_json_file(directory.join("config.json"))?;
-        let path = directory.join("model.safetensors");
-        let source: HashMap<_, _> = Tensor::read_safetensors(&path)
-            .with_context(|| format!("loading GPT-2 weights from {}", path.display()))?
-            .into_iter()
-            .collect();
-        let vars = nn::VarStore::new(device);
-        let model = Self::new(&vars.root(), config)?;
-        tch::no_grad(|| -> Result<()> {
-            for (name, mut target) in vars.variables() {
-                let value = source
-                    .get(&name)
-                    .or_else(|| {
-                        name.strip_prefix("transformer.")
-                            .and_then(|key| source.get(key))
-                    })
-                    .with_context(|| {
-                        format!("missing GPT-2 weight {name} in {}", path.display())
-                    })?;
-                ensure!(
-                    value.size() == target.size(),
-                    "{name}: checkpoint shape {:?}, model shape {:?}",
-                    value.size(),
-                    target.size()
-                );
-                ensure!(
-                    matches!(
-                        value.kind(),
-                        Kind::Float | Kind::Half | Kind::BFloat16 | Kind::Double
-                    ),
-                    "{name}: expected a floating-point checkpoint weight"
-                );
-                target
-                    .f_copy_(value)
-                    .with_context(|| format!("copying GPT-2 weight {name}"))?;
-            }
-            Ok(())
-        })?;
-        Ok((vars, model))
-    }
-
-    /// Compute logits with shape [batch, sequence, vocab_size].
+    /// Returns the final hidden state with shape [batch, sequence, hidden_size].
     pub fn forward_t(&self, input_ids: &Tensor, train: bool) -> Result<Tensor> {
-        Ok(self
-            .forward_with_options(input_ids, Gpt2ForwardOptions::default(), train)?
-            .logits)
+        self.forward_hidden(input_ids, ModelInputs::default(), train)
     }
 
-    /// Compute logits and optional shifted-label cross-entropy.
-    pub fn forward_with_options(
+    pub fn forward_hidden(
         &self,
         input_ids: &Tensor,
-        options: Gpt2ForwardOptions<'_>,
+        options: ModelInputs<'_>,
         train: bool,
-    ) -> Result<Gpt2Output> {
+    ) -> Result<Tensor> {
         let (batch, seq) = input_ids.size2()?;
         let device = self.wte.ws.device();
         ensure!(
@@ -314,7 +225,6 @@ impl Gpt2LmHeadModel {
         for (name, tensor) in [
             ("attention_mask", options.attention_mask),
             ("token_type_ids", options.token_type_ids),
-            ("labels", options.labels),
         ] {
             if let Some(tensor) = tensor {
                 ensure!(
@@ -355,10 +265,114 @@ impl Gpt2LmHeadModel {
         for layer in &self.h {
             x = layer.forward(&x, mask.as_ref(), &self.config, train, self.oxide)?;
         }
-        let x = x.apply(&self.ln_f);
+        Ok(x.apply(&self.ln_f))
+    }
+}
+
+impl BaseModel for Gpt2Model {
+    fn forward(
+        &self,
+        input_ids: &Tensor,
+        options: ModelInputs<'_>,
+        train: bool,
+    ) -> Result<BaseModelOutput> {
+        Ok(BaseModelOutput {
+            last_hidden_state: self.forward_hidden(input_ids, options, train)?,
+        })
+    }
+}
+
+pub(super) fn backbone_checkpoint_alias(name: &str) -> Option<String> {
+    Some(format!("transformer.{name}"))
+}
+
+pub(super) fn lm_checkpoint_alias(name: &str) -> Option<String> {
+    name.strip_prefix("transformer.").map(str::to_owned)
+}
+
+/// GPT-2 causal language model with a tied output head by default.
+#[derive(Debug)]
+pub struct Gpt2LmHeadModel {
+    transformer: Gpt2Model,
+    lm_head: Option<nn::Linear>,
+}
+
+impl Gpt2LmHeadModel {
+    pub fn new(path: &nn::Path<'_>, config: Gpt2Config) -> Result<Self> {
+        let transformer = Gpt2Model::new(&(path / "transformer"), config)?;
+        let config = transformer.config();
+        let lm_head = (!config.tie_word_embeddings).then(|| {
+            nn::linear(
+                path / "lm_head",
+                config.n_embd,
+                config.vocab_size,
+                nn::LinearConfig {
+                    ws_init: nn::Init::Randn {
+                        mean: 0.0,
+                        stdev: config.initializer_range,
+                    },
+                    bias: false,
+                    ..Default::default()
+                },
+            )
+        });
+        Ok(Self {
+            transformer,
+            lm_head,
+        })
+    }
+
+    pub fn config(&self) -> &Gpt2Config {
+        self.transformer.config()
+    }
+
+    /// Use CUDA Oxide for supported low-precision causal attention calls.
+    pub fn with_flash_attention(mut self) -> Self {
+        self.transformer.oxide = true;
+        self
+    }
+
+    /// Loads a local Hugging Face snapshot with single-file or sharded SafeTensors.
+    pub fn from_pretrained(
+        directory: impl AsRef<Path>,
+        device: Device,
+    ) -> Result<(nn::VarStore, Self)> {
+        let directory = directory.as_ref();
+        let config = Gpt2Config::from_json_file(directory.join("config.json"))?;
+        let vars = nn::VarStore::new(device);
+        let model = Self::new(&vars.root(), config)?;
+        load_safetensors(directory, &vars, lm_checkpoint_alias)?;
+        Ok((vars, model))
+    }
+
+    pub fn forward_t(&self, input_ids: &Tensor, train: bool) -> Result<Tensor> {
+        Ok(self
+            .forward_with_options(input_ids, Gpt2ForwardOptions::default(), train)?
+            .logits)
+    }
+
+    /// Computes logits and optional shifted-label cross-entropy.
+    pub fn forward_with_options(
+        &self,
+        input_ids: &Tensor,
+        options: Gpt2ForwardOptions<'_>,
+        train: bool,
+    ) -> Result<Gpt2Output> {
+        let seq = input_ids.size2()?.1;
+        if let Some(labels) = options.labels {
+            ensure!(
+                labels.size() == input_ids.size()
+                    && labels.device() == self.transformer.wte.ws.device(),
+                "labels must match the input shape and model device"
+            );
+            ensure!(labels.kind() == Kind::Int64, "labels must be int64");
+        }
+        let x = self
+            .transformer
+            .forward_hidden(input_ids, options.into(), train)?;
         let logits = match &self.lm_head {
             Some(head) => x.apply(head),
-            None => x.linear(&self.wte.ws, None::<&Tensor>),
+            None => x.linear(&self.transformer.wte.ws, None::<&Tensor>),
         };
         let loss = options
             .labels
@@ -366,7 +380,7 @@ impl Gpt2LmHeadModel {
                 // The final logit has no next token within this input.
                 let shifted = logits
                     .narrow(1, 0, seq - 1)
-                    .reshape([-1, self.config.vocab_size]);
+                    .reshape([-1, self.config().vocab_size]);
                 let labels = labels.narrow(1, 1, seq - 1).reshape([-1]);
                 let sum = shifted.to_kind(Kind::Float).f_cross_entropy_loss(
                     &labels,
@@ -379,5 +393,16 @@ impl Gpt2LmHeadModel {
             })
             .transpose()?;
         Ok(Gpt2Output { logits, loss })
+    }
+}
+
+impl CausalLanguageModel for Gpt2LmHeadModel {
+    fn forward(
+        &self,
+        input_ids: &Tensor,
+        options: Gpt2ForwardOptions<'_>,
+        train: bool,
+    ) -> Result<Gpt2Output> {
+        self.forward_with_options(input_ids, options, train)
     }
 }
