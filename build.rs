@@ -15,6 +15,10 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/torch/cuda/stream.h");
     let fused_optim = "cpp/torch/optim/fused.cpp";
     println!("cargo:rerun-if-changed={fused_optim}");
+    let inference_mode = "cpp/torch/autograd/inference_mode.cpp";
+    println!("cargo:rerun-if-changed={inference_mode}");
+    let backend_context = "cpp/torch/backends/context.cpp";
+    println!("cargo:rerun-if-changed={backend_context}");
     let flash_bridge = "cpp/torch/kernels/flash_attention/bridge.cpp";
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
@@ -49,6 +53,8 @@ fn main() {
         .file(foreach_api)
         .file(cuda_bridge)
         .file(fused_optim)
+        .file(inference_mode)
+        .file(backend_context)
         .file(flash_bridge);
     for include in torch {
         build.flag("-isystem").flag(include);

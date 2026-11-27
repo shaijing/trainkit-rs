@@ -226,12 +226,15 @@ mod tests {
         })??;
         assert_eq!(CudaStream::current(0)?, original);
 
-        default.wait_event(&end)?;
-        default.record_stream(&tensor)?;
-        let result = default.with_current(|| tensor.f_sum(Kind::Float))??;
+        // Other tests can enqueue work on the shared default stream.
+        let consumer = CudaStream::pooled(0, true)?;
+        assert_ne!(consumer, pooled);
+        consumer.wait_event(&end)?;
+        consumer.record_stream(&tensor)?;
+        let result = consumer.with_current(|| tensor.f_sum(Kind::Float))??;
         drop(tensor);
-        default.synchronize()?;
-        assert!(default.query()?);
+        consumer.synchronize()?;
+        assert!(consumer.query()?);
         assert_eq!(result.double_value(&[]), 64.0);
         end.synchronize()?;
         assert!(end.query()?);
