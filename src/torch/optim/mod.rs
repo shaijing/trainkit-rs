@@ -1,11 +1,32 @@
+//! Training optimizers with ordered parameter groups and checkpoint support.
+//!
+//! The per-parameter Adafactor, Adadelta, Adagrad, Adamax, ASGD, NAdam, RAdam,
+//! RMSprop, Rprop and SparseAdam implementations use scalar learning rates and
+//! eager ATen operations. Configure them with their corresponding config types.
+//! Adagrad accepts dense and COO sparse gradients, while SparseAdam uses COO
+//! sparse gradients for dense parameters. LBFGS uses one parameter group and
+//! reevaluates a loss closure for each objective evaluation.
+
+pub mod adadelta;
+pub mod adafactor;
+pub mod adagrad;
 pub mod adam;
+pub mod adamax;
 pub mod adamw;
+mod adaptive;
+pub mod asgd;
 pub mod checkpoint;
 mod fused;
+pub mod lbfgs;
 pub mod lr_scheduler;
 pub mod muon;
+pub mod nadam;
+pub mod radam;
+pub mod rmsprop;
+pub mod rprop;
 pub mod sam;
 pub mod sgd;
+pub mod sparse_adam;
 
 use std::collections::HashSet;
 
@@ -244,3 +265,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod pytorch_tests;
