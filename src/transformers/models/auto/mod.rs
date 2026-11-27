@@ -16,6 +16,7 @@ pub use modeling_auto::{
     CausalLmInputs, CausalLmOutput, ModelInputs,
 };
 
+use super::bert::{BertConfig, BertModel, backbone_checkpoint_alias as bert_checkpoint_alias};
 use super::gpt2::{
     Gpt2Config, Gpt2LmHeadModel, Gpt2Model, backbone_checkpoint_alias, lm_checkpoint_alias,
 };
@@ -44,6 +45,12 @@ pub struct AutoRegistry {
 impl Default for AutoRegistry {
     fn default() -> Self {
         let mut registry = Self::empty();
+        registry
+            .register_config::<BertConfig>()
+            .expect("register BERT configuration");
+        registry
+            .register_model::<BertConfig, BertModel>(BertModel::new, Some(bert_checkpoint_alias))
+            .expect("register BERT backbone");
         registry
             .register_config::<Gpt2Config>()
             .expect("register GPT-2 configuration");
