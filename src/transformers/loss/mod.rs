@@ -1,137 +1,91 @@
-//! Shared Hugging Face task losses.
+//! Shared loss functions for Hugging Face-style model heads and training loops.
+
+mod classification;
+mod language_model;
+pub mod loss_ctc;
+pub mod loss_for_object_detection;
+mod segmentation;
+#[cfg(test)]
+mod tests;
+
+pub use classification::*;
+pub use language_model::*;
+pub use loss_ctc::{CtcLossOptions, ctc_loss};
+pub use segmentation::{SemanticSegmentationOptions, semantic_segmentation_loss};
 
 use anyhow::{Result, ensure};
 use tch::{Kind, Reduction, Tensor};
 
-pub(super) fn causal_lm_loss(logits: &Tensor, labels: &Tensor) -> Result<Tensor> {
-    let (batch, seq, vocab) = logits.size3()?;
-    ensure!(
-        seq > 0
-            && labels.size() == [batch, seq]
-            && labels.device() == logits.device()
-            && labels.f_kind()? == Kind::Int64,
-        "causal LM labels must be int64 and match token shape and device"
-    );
-    let scores = logits
-        .f_narrow(1, 0, seq - 1)?
-        .f_reshape([-1, vocab])?
-        .f_to_kind(Kind::Float)?;
-    let targets = labels.f_narrow(1, 1, seq - 1)?.f_reshape([-1])?;
-    let sum = scores.f_cross_entropy_loss(&targets, None::<&Tensor>, Reduction::Sum, -100, 0.0)?;
-    Ok(sum.f_div(&targets.f_ne(-100)?.f_sum(Kind::Float)?.f_clamp_min(1.0)?)?)
+#[derive(Debug, Clone, Copy)]
+pub enum BatchItems<'a> {
+    Count(u64),
+    Tensor(&'a Tensor),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClassificationProblemType {
-    Regression,
-    SingleLabelClassification,
-    MultiLabelClassification,
+#[derive(Debug, Clone, Copy, Default)]
+pub enum CrossEntropyReduction<'a> {
+    /// ATen mean reduction. An all-ignored batch produces NaN.
+    #[default]
+    Mean,
+    Sum,
+    /// Divides the summed loss by an external count, as used for gradient accumulation.
+    BatchItems(BatchItems<'a>),
+    /// Like mean, with a differentiable zero for all-ignored batches.
+    MeanOrZero,
 }
 
-pub(super) fn sequence_classification_loss(
+#[derive(Debug, Clone, Copy)]
+pub struct CrossEntropyOptions<'a> {
+    pub reduction: CrossEntropyReduction<'a>,
+    pub ignore_index: i64,
+}
+
+impl Default for CrossEntropyOptions<'_> {
+    fn default() -> Self {
+        Self {
+            reduction: CrossEntropyReduction::Mean,
+            ignore_index: -100,
+        }
+    }
+}
+
+/// Cross-entropy with the same external-normalizer behavior as Transformers'
+/// `fixed_cross_entropy`. Integer targets may start on a different device.
+pub fn fixed_cross_entropy(
     logits: &Tensor,
     labels: &Tensor,
-    num_labels: i64,
-    problem_type: Option<ClassificationProblemType>,
+    options: CrossEntropyOptions<'_>,
 ) -> Result<Tensor> {
     ensure!(
-        labels.device() == logits.device(),
-        "classification labels must be on the model device"
+        matches!(labels.f_kind()?, Kind::Int | Kind::Int64),
+        "cross entropy requires integer class labels"
     );
-    let kind = labels.f_kind()?;
-    let problem = match problem_type {
-        Some(problem) => problem,
-        None if num_labels == 1 => ClassificationProblemType::Regression,
-        None if matches!(kind, Kind::Int | Kind::Int64) => {
-            ClassificationProblemType::SingleLabelClassification
-        }
-        None => ClassificationProblemType::MultiLabelClassification,
+    let labels = labels
+        .f_to_device(logits.device())?
+        .f_to_kind(Kind::Int64)?;
+    let reduction = match options.reduction {
+        CrossEntropyReduction::Mean => Reduction::Mean,
+        _ => Reduction::Sum,
     };
-    Ok(match problem {
-        ClassificationProblemType::Regression => {
-            let (logits, labels) = if num_labels == 1 {
-                (logits.f_reshape([-1])?, labels.f_reshape([-1])?)
-            } else {
-                (logits.shallow_clone(), labels.shallow_clone())
-            };
-            ensure!(
-                logits.size() == labels.size(),
-                "regression labels must match logits"
-            );
-            logits.f_mse_loss(&labels.f_to_kind(logits.f_kind()?)?, Reduction::Mean)?
-        }
-        ClassificationProblemType::SingleLabelClassification => {
-            ensure!(
-                matches!(kind, Kind::Int | Kind::Int64)
-                    && labels.numel() == logits.size()[0] as usize,
-                "classification requires one integer class ID per example"
-            );
-            logits.f_cross_entropy_loss(
-                &labels.f_reshape([-1])?.f_to_kind(Kind::Int64)?,
-                None::<&Tensor>,
-                Reduction::Mean,
-                -100,
-                0.0,
-            )?
-        }
-        ClassificationProblemType::MultiLabelClassification => {
-            ensure!(
-                labels.f_is_floating_point()? && labels.size() == logits.size(),
-                "multi-label targets must be floating point and match logits"
-            );
-            logits.f_binary_cross_entropy_with_logits(
-                labels,
-                None::<&Tensor>,
-                None::<&Tensor>,
-                Reduction::Mean,
-            )?
+    let loss = logits.f_cross_entropy_loss(
+        &labels,
+        None::<&Tensor>,
+        reduction,
+        options.ignore_index,
+        0.0,
+    )?;
+    Ok(match options.reduction {
+        CrossEntropyReduction::Mean | CrossEntropyReduction::Sum => loss,
+        CrossEntropyReduction::MeanOrZero => loss.f_div(
+            &labels
+                .f_ne(options.ignore_index)?
+                .f_sum(Kind::Int64)?
+                .f_clamp_min(1)?,
+        )?,
+        CrossEntropyReduction::BatchItems(BatchItems::Count(n)) => loss.f_div_scalar(n as f64)?,
+        CrossEntropyReduction::BatchItems(BatchItems::Tensor(count)) => {
+            ensure!(count.dim() == 0, "batch item count must be a scalar tensor");
+            loss.f_div(&count.f_to_device(loss.device())?)?
         }
     })
-}
-
-pub(super) fn token_classification_loss(logits: &Tensor, labels: &Tensor) -> Result<Tensor> {
-    let (batch, seq, classes) = logits.size3()?;
-    ensure!(
-        labels.size() == [batch, seq]
-            && labels.device() == logits.device()
-            && labels.f_kind()? == Kind::Int64,
-        "token classification labels must be int64 and match input shape and device"
-    );
-    Ok(logits.f_reshape([-1, classes])?.f_cross_entropy_loss(
-        &labels.f_reshape([-1])?,
-        None::<&Tensor>,
-        Reduction::Mean,
-        -100,
-        0.0,
-    )?)
-}
-
-pub(super) fn question_answering_loss(
-    start_logits: &Tensor,
-    end_logits: &Tensor,
-    start: Option<&Tensor>,
-    end: Option<&Tensor>,
-) -> Result<Option<Tensor>> {
-    let (start, end) = match (start, end) {
-        (None, None) => return Ok(None),
-        (Some(start), Some(end)) => (start, end),
-        _ => anyhow::bail!("question answering requires both start and end positions"),
-    };
-    let (batch, seq) = start_logits.size2()?;
-    let loss = |scores: &Tensor, targets: &Tensor| -> Result<Tensor> {
-        ensure!(
-            targets.device() == scores.device()
-                && targets.f_kind()? == Kind::Int64
-                && matches!(targets.size().as_slice(), [b] | [b, 1] if *b == batch),
-            "QA positions must be int64 [batch] or [batch,1] on the model device"
-        );
-        let targets = targets.f_reshape([batch])?.f_clamp(0, seq)?;
-        Ok(scores.f_cross_entropy_loss(&targets, None::<&Tensor>, Reduction::Mean, seq, 0.0)?)
-    };
-    Ok(Some(
-        loss(start_logits, start)?
-            .f_add(&loss(end_logits, end)?)?
-            .f_div_scalar(2.0)?,
-    ))
 }

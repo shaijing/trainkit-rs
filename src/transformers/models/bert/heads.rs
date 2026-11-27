@@ -1,7 +1,7 @@
 //! BERT masked language modeling and sequence classification heads.
 
 use anyhow::{Result, ensure};
-use tch::{Kind, Reduction, Tensor, nn};
+use tch::{Tensor, nn};
 
 use crate::transformers::models::auto::{
     MaskedLanguageModel, MaskedLmInputs, MaskedLmOutput, SequenceClassificationInputs,
@@ -9,7 +9,8 @@ use crate::transformers::models::auto::{
 };
 
 use crate::transformers::loss::{
-    question_answering_loss, sequence_classification_loss, token_classification_loss,
+    masked_lm_loss, question_answering_loss, sequence_classification_loss,
+    token_classification_loss,
 };
 
 use super::{BertConfig, BertModel, Dropout, activate, layer_norm, linear};
@@ -70,22 +71,7 @@ impl BertForMaskedLm {
         let logits = hidden.f_linear(weight, Some(&self.bias))?;
         let loss = options
             .labels
-            .map(|labels| -> Result<_> {
-                ensure!(
-                    labels.size() == input_ids.size()
-                        && labels.device() == logits.device()
-                        && labels.f_kind()? == Kind::Int64,
-                    "masked LM labels must be int64 and match input shape and device"
-                );
-                let scores = logits.f_reshape([-1, self.bert.config().vocab_size])?;
-                Ok(scores.f_cross_entropy_loss(
-                    &labels.f_reshape([-1])?,
-                    None::<&Tensor>,
-                    Reduction::Mean,
-                    -100,
-                    0.0,
-                )?)
-            })
+            .map(|labels| masked_lm_loss(&logits, labels, Default::default()))
             .transpose()?;
         Ok(MaskedLmOutput { logits, loss })
     }
