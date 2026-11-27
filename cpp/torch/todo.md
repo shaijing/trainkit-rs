@@ -20,15 +20,15 @@
 | Fused 优化器 | `_fused_adagrad_` 和带 Tensor 学习率的 Adam、AdamW、SGD 重载 | Adam、AdamW、SGD 的标量学习率路径 |
 | 显式 Generator | `randint_like` 等其余显式 Generator 重载见下表 | 已支持 `randperm`、`rand_like`、`randn_like`，以及 `rand`、`randn`、`randint`、`randperm` 和两个 like 算子的 Generator out 重载。 [Rust Generator](../../src/torch/random.rs) |
 | 线代与稀疏 | `linalg_vector_norm`、`linalg_matrix_norm`、`linalg__powsum`、`_sparse_mm_reduce_impl_backward` 和 `_sparse_semi_structured_addmm` | 可按重载补齐 |
-| Foreach | 逐项核对 `Scalar`、`Tensor` 和 `out` 等重载 | 清单中有 147 条属于现有 foreach 桥接的算子家族 |
+| Foreach | LibTorch 2.13 的现有重载已核对完毕 | 49 个家族共 223 个重载，包含下表的 147 条显式声明、75 条派生 `out` 和派生 `_foreach_zero`。 [Rust Foreach](../../src/torch/foreach/mod.rs) |
 
 ## 未匹配到 torch-sys 导出的完整清单
 
-行号对应 `205e1e1` 的 `native_functions.yaml`。TrainKit 标记分为三种。
+行号对应 `205e1e1` 的 `native_functions.yaml`。TrainKit 标记说明如下。
 
 - **同重载**表示调用了同一个 ATen 重载，Rust 包装可能只开放部分参数。
 - **等效采样**表示可通过独立 Generator 与原地采样完成相同的常用操作。
-- **Foreach 家族**表示仓库已有这个算子家族的桥接，具体重载需逐项核对。
+- **同重载**后附 Rust 函数名的行已核对到具体公开入口。
 
 空白表示本次对照未识别到对应的 TrainKit 桥接。
 
@@ -56,153 +56,153 @@
 | 15392 | `_efficient_attention_forward(Tensor query, Tensor key, Tensor value, Tensor? bias, Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, SymInt? max_seqlen_q, SymInt? max_seqlen_k, float dropout_p, int custom_mask_type, bool compute_log_sumexp=False, *, float? scale=None, Tensor? seqlen_k=None, int? window_size=None) -> (Tensor output, Tensor logsumexp, Tensor philox_seed, Tensor philox_offset, SymInt max_seqlen_batch_q, SymInt max_seqlen_batch_k)` |  |
 | 15365 | `_flash_attention_forward(Tensor query, Tensor key, Tensor value, Tensor? cum_seq_q, Tensor? cum_seq_k, SymInt max_q, SymInt max_k, float dropout_p, bool is_causal, bool return_debug_mask, *, float? scale=None, SymInt? window_size_left=None, SymInt? window_size_right=None, Tensor? seqused_k=None, Tensor? alibi_slopes=None, Tensor? block_table=None, int? num_splits=None) -> (Tensor output, Tensor softmax_logsumexp, Tensor rng_state, Tensor unused, Tensor debug_attn_mask)` | 同重载 |
 | 15378 | `_flash_attention_forward.quantized(Tensor query, Tensor key, Tensor value, Tensor? cum_seq_q, Tensor? cum_seq_k, SymInt max_q, SymInt max_k, float dropout_p, bool is_causal, bool return_debug_mask, Tensor? q_descale, Tensor? k_descale, Tensor? v_descale, *, float? scale=None, SymInt? window_size_left=None, SymInt? window_size_right=None, Tensor? seqused_k=None, Tensor? alibi_slopes=None) -> (Tensor output, Tensor softmax_logsumexp, Tensor rng_state, Tensor unused, Tensor debug_attn_mask)` | 同重载 |
-| 11062 | `_foreach_abs(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11071 | `_foreach_abs_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11081 | `_foreach_acos(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11089 | `_foreach_acos_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 10500 | `_foreach_add.List(Tensor[] self, Tensor[] other, *, Scalar alpha=1) -> Tensor[]` | Foreach 家族 |
-| 10482 | `_foreach_add.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10519 | `_foreach_add.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10536 | `_foreach_add.Tensor(Tensor[] self, Tensor other, *, Scalar alpha=1) -> Tensor[]` | Foreach 家族 |
-| 10509 | `_foreach_add_.List(Tensor(a!)[] self, Tensor[] other, *, Scalar alpha=1) -> ()` | Foreach 家族 |
-| 10490 | `_foreach_add_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10527 | `_foreach_add_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 10544 | `_foreach_add_.Tensor(Tensor(a!)[] self, Tensor other, *, Scalar alpha=1) -> ()` | Foreach 家族 |
-| 10958 | `_foreach_addcdiv.Scalar(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> Tensor[]` | Foreach 家族 |
-| 10966 | `_foreach_addcdiv.ScalarList(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10974 | `_foreach_addcdiv.Tensor(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> Tensor[]` | Foreach 家族 |
-| 10982 | `_foreach_addcdiv_.Scalar(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> ()` | Foreach 家族 |
-| 10991 | `_foreach_addcdiv_.ScalarList(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 11000 | `_foreach_addcdiv_.Tensor(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> ()` | Foreach 家族 |
-| 11009 | `_foreach_addcmul.Scalar(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> Tensor[]` | Foreach 家族 |
-| 11018 | `_foreach_addcmul.ScalarList(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 11026 | `_foreach_addcmul.Tensor(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> Tensor[]` | Foreach 家族 |
-| 11034 | `_foreach_addcmul_.Scalar(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> ()` | Foreach 家族 |
-| 11044 | `_foreach_addcmul_.ScalarList(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 11053 | `_foreach_addcmul_.Tensor(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> ()` | Foreach 家族 |
-| 11098 | `_foreach_asin(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11106 | `_foreach_asin_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11115 | `_foreach_atan(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11123 | `_foreach_atan_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11132 | `_foreach_ceil(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11140 | `_foreach_ceil_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 10767 | `_foreach_clamp_max.List(Tensor[] self, Tensor[] other) -> Tensor[]` | Foreach 家族 |
-| 10750 | `_foreach_clamp_max.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10784 | `_foreach_clamp_max.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10775 | `_foreach_clamp_max_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | Foreach 家族 |
-| 10758 | `_foreach_clamp_max_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10792 | `_foreach_clamp_max_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 10818 | `_foreach_clamp_min.List(Tensor[] self, Tensor[] other) -> Tensor[]` | Foreach 家族 |
-| 10801 | `_foreach_clamp_min.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10835 | `_foreach_clamp_min.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10826 | `_foreach_clamp_min_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | Foreach 家族 |
-| 10809 | `_foreach_clamp_min_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10843 | `_foreach_clamp_min_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 11723 | `_foreach_clone(Tensor[] self, *, MemoryFormat? memory_format=None) -> Tensor[]` | Foreach 家族 |
-| 11741 | `_foreach_copy(Tensor[] self, Tensor[] src, bool non_blocking=False) -> Tensor[] self_out` | Foreach 家族 |
-| 11731 | `_foreach_copy_(Tensor(a!)[] self, Tensor[] src, bool non_blocking=False) -> ()` | Foreach 家族 |
-| 11149 | `_foreach_cos(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11157 | `_foreach_cos_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11166 | `_foreach_cosh(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11174 | `_foreach_cosh_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 10695 | `_foreach_div.List(Tensor[] self, Tensor[] other) -> Tensor[]` | Foreach 家族 |
-| 10678 | `_foreach_div.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10714 | `_foreach_div.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10731 | `_foreach_div.Tensor(Tensor[] self, Tensor other) -> Tensor[]` | Foreach 家族 |
-| 10704 | `_foreach_div_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | Foreach 家族 |
-| 10686 | `_foreach_div_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10722 | `_foreach_div_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 10740 | `_foreach_div_.Tensor(Tensor(a!)[] self, Tensor other) -> ()` | Foreach 家族 |
-| 11183 | `_foreach_erf(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11191 | `_foreach_erf_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11200 | `_foreach_erfc(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11208 | `_foreach_erfc_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11217 | `_foreach_exp(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11225 | `_foreach_exp_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11234 | `_foreach_expm1(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11242 | `_foreach_expm1_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11251 | `_foreach_floor(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11259 | `_foreach_floor_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11268 | `_foreach_frac(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11276 | `_foreach_frac_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11285 | `_foreach_lerp.List(Tensor[] self, Tensor[] tensors1, Tensor[] weights) -> Tensor[]` | Foreach 家族 |
-| 11302 | `_foreach_lerp.Scalar(Tensor[] self, Tensor[] tensors1, Scalar weight) -> Tensor[]` | Foreach 家族 |
-| 11319 | `_foreach_lerp.ScalarList(Tensor[] self, Tensor[] tensors1, Scalar[] weight) -> Tensor[]` | Foreach 家族 |
-| 11293 | `_foreach_lerp_.List(Tensor(a!)[] self, Tensor[] tensors1, Tensor[] weights) -> ()` | Foreach 家族 |
-| 11310 | `_foreach_lerp_.Scalar(Tensor(a!)[] self, Tensor[] tensors1, Scalar weight) -> ()` | Foreach 家族 |
-| 11327 | `_foreach_lerp_.ScalarList(Tensor(a!)[] self, Tensor[] tensors1, Scalar[] weight) -> ()` | Foreach 家族 |
-| 11336 | `_foreach_lgamma(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11344 | `_foreach_lgamma_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11353 | `_foreach_log(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11370 | `_foreach_log10(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11378 | `_foreach_log10_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11387 | `_foreach_log1p(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11395 | `_foreach_log1p_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11404 | `_foreach_log2(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11412 | `_foreach_log2_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11361 | `_foreach_log_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11421 | `_foreach_max(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 10872 | `_foreach_maximum.List(Tensor[] self, Tensor[] other) -> Tensor[]` | Foreach 家族 |
-| 10853 | `_foreach_maximum.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10890 | `_foreach_maximum.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10880 | `_foreach_maximum_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | Foreach 家族 |
-| 10861 | `_foreach_maximum_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10898 | `_foreach_maximum_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 10924 | `_foreach_minimum.List(Tensor[] self, Tensor[] other) -> Tensor[]` | Foreach 家族 |
-| 10907 | `_foreach_minimum.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10941 | `_foreach_minimum.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10932 | `_foreach_minimum_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | Foreach 家族 |
-| 10915 | `_foreach_minimum_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10949 | `_foreach_minimum_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 11748 | `_foreach_mm(Tensor[] self, Tensor[] mat2) -> Tensor[]` | Foreach 家族 |
-| 10623 | `_foreach_mul.List(Tensor[] self, Tensor[] other) -> Tensor[]` | Foreach 家族 |
-| 10605 | `_foreach_mul.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10642 | `_foreach_mul.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10659 | `_foreach_mul.Tensor(Tensor[] self, Tensor other) -> Tensor[]` | Foreach 家族 |
-| 10632 | `_foreach_mul_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | Foreach 家族 |
-| 10613 | `_foreach_mul_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10650 | `_foreach_mul_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 10668 | `_foreach_mul_.Tensor(Tensor(a!)[] self, Tensor other) -> ()` | Foreach 家族 |
-| 11430 | `_foreach_neg(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11438 | `_foreach_neg_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11447 | `_foreach_norm.Scalar(Tensor[] self, Scalar ord=2, ScalarType? dtype=None) -> Tensor[]` | Foreach 家族 |
-| 11467 | `_foreach_pow.List(Tensor[] self, Tensor[] exponent) -> Tensor[]` | Foreach 家族 |
-| 11475 | `_foreach_pow.Scalar(Tensor[] self, Scalar exponent) -> Tensor[]` | Foreach 家族 |
-| 11491 | `_foreach_pow.ScalarAndTensor(Scalar self, Tensor[] exponent) -> Tensor[]` | Foreach 家族 |
-| 11483 | `_foreach_pow.ScalarList(Tensor[] self, Scalar[] exponent) -> Tensor[]` | Foreach 家族 |
-| 11499 | `_foreach_pow_.List(Tensor(a!)[] self, Tensor[] exponent) -> ()` | Foreach 家族 |
-| 11508 | `_foreach_pow_.Scalar(Tensor(a!)[] self, Scalar exponent) -> ()` | Foreach 家族 |
-| 11517 | `_foreach_pow_.ScalarList(Tensor(a!)[] self, Scalar[] exponent) -> ()` | Foreach 家族 |
-| 11458 | `_foreach_powsum.Scalar(Tensor[] self, Scalar ord=2, ScalarType? dtype=None) -> Tensor[]` | Foreach 家族 |
-| 11526 | `_foreach_reciprocal(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11534 | `_foreach_reciprocal_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11543 | `_foreach_round(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11551 | `_foreach_round_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11560 | `_foreach_rsqrt(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11568 | `_foreach_rsqrt_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11577 | `_foreach_sigmoid(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11585 | `_foreach_sigmoid_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11594 | `_foreach_sign(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11602 | `_foreach_sign_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11611 | `_foreach_sin(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11619 | `_foreach_sin_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11628 | `_foreach_sinh(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11636 | `_foreach_sinh_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11645 | `_foreach_sqrt(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11653 | `_foreach_sqrt_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 10571 | `_foreach_sub.List(Tensor[] self, Tensor[] other, *, Scalar alpha=1) -> Tensor[]` | Foreach 家族 |
-| 10554 | `_foreach_sub.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | Foreach 家族 |
-| 10588 | `_foreach_sub.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | Foreach 家族 |
-| 10579 | `_foreach_sub_.List(Tensor(a!)[] self, Tensor[] other, *, Scalar alpha=1) -> ()` | Foreach 家族 |
-| 10562 | `_foreach_sub_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | Foreach 家族 |
-| 10596 | `_foreach_sub_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | Foreach 家族 |
-| 11663 | `_foreach_tan(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11671 | `_foreach_tan_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11680 | `_foreach_tanh(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11688 | `_foreach_tanh_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11697 | `_foreach_trunc(Tensor[] self) -> Tensor[]` | Foreach 家族 |
-| 11705 | `_foreach_trunc_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
-| 11714 | `_foreach_zero_(Tensor(a!)[] self) -> ()` | Foreach 家族 |
+| 11062 | `_foreach_abs(Tensor[] self) -> Tensor[]` | 同重载 · `abs` |
+| 11071 | `_foreach_abs_(Tensor(a!)[] self) -> ()` | 同重载 · `abs_` |
+| 11081 | `_foreach_acos(Tensor[] self) -> Tensor[]` | 同重载 · `acos` |
+| 11089 | `_foreach_acos_(Tensor(a!)[] self) -> ()` | 同重载 · `acos_` |
+| 10500 | `_foreach_add.List(Tensor[] self, Tensor[] other, *, Scalar alpha=1) -> Tensor[]` | 同重载 · `add_typed` |
+| 10482 | `_foreach_add.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `add_scalar_typed` |
+| 10519 | `_foreach_add.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `add_scalars_typed` |
+| 10536 | `_foreach_add.Tensor(Tensor[] self, Tensor other, *, Scalar alpha=1) -> Tensor[]` | 同重载 · `add_tensor_typed` |
+| 10509 | `_foreach_add_.List(Tensor(a!)[] self, Tensor[] other, *, Scalar alpha=1) -> ()` | 同重载 · `add_typed_` |
+| 10490 | `_foreach_add_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `add_scalar_typed_` |
+| 10527 | `_foreach_add_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `add_scalars_typed_` |
+| 10544 | `_foreach_add_.Tensor(Tensor(a!)[] self, Tensor other, *, Scalar alpha=1) -> ()` | 同重载 · `add_tensor_typed_` |
+| 10958 | `_foreach_addcdiv.Scalar(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> Tensor[]` | 同重载 · `addcdiv_typed` |
+| 10966 | `_foreach_addcdiv.ScalarList(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> Tensor[]` | 同重载 · `addcdiv_scalars_typed` |
+| 10974 | `_foreach_addcdiv.Tensor(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> Tensor[]` | 同重载 · `addcdiv_tensor` |
+| 10982 | `_foreach_addcdiv_.Scalar(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> ()` | 同重载 · `addcdiv_typed_` |
+| 10991 | `_foreach_addcdiv_.ScalarList(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> ()` | 同重载 · `addcdiv_scalars_typed_` |
+| 11000 | `_foreach_addcdiv_.Tensor(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> ()` | 同重载 · `addcdiv_tensor_` |
+| 11009 | `_foreach_addcmul.Scalar(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> Tensor[]` | 同重载 · `addcmul_typed` |
+| 11018 | `_foreach_addcmul.ScalarList(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> Tensor[]` | 同重载 · `addcmul_scalars_typed` |
+| 11026 | `_foreach_addcmul.Tensor(Tensor[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> Tensor[]` | 同重载 · `addcmul_tensor` |
+| 11034 | `_foreach_addcmul_.Scalar(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar value=1) -> ()` | 同重载 · `addcmul_typed_` |
+| 11044 | `_foreach_addcmul_.ScalarList(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Scalar[] scalars) -> ()` | 同重载 · `addcmul_scalars_typed_` |
+| 11053 | `_foreach_addcmul_.Tensor(Tensor(a!)[] self, Tensor[] tensor1, Tensor[] tensor2, Tensor scalars) -> ()` | 同重载 · `addcmul_tensor_` |
+| 11098 | `_foreach_asin(Tensor[] self) -> Tensor[]` | 同重载 · `asin` |
+| 11106 | `_foreach_asin_(Tensor(a!)[] self) -> ()` | 同重载 · `asin_` |
+| 11115 | `_foreach_atan(Tensor[] self) -> Tensor[]` | 同重载 · `atan` |
+| 11123 | `_foreach_atan_(Tensor(a!)[] self) -> ()` | 同重载 · `atan_` |
+| 11132 | `_foreach_ceil(Tensor[] self) -> Tensor[]` | 同重载 · `ceil` |
+| 11140 | `_foreach_ceil_(Tensor(a!)[] self) -> ()` | 同重载 · `ceil_` |
+| 10767 | `_foreach_clamp_max.List(Tensor[] self, Tensor[] other) -> Tensor[]` | 同重载 · `clamp_max` |
+| 10750 | `_foreach_clamp_max.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `clamp_max_scalar_typed` |
+| 10784 | `_foreach_clamp_max.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `clamp_max_scalars_typed` |
+| 10775 | `_foreach_clamp_max_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | 同重载 · `clamp_max_` |
+| 10758 | `_foreach_clamp_max_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `clamp_max_scalar_typed_` |
+| 10792 | `_foreach_clamp_max_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `clamp_max_scalars_typed_` |
+| 10818 | `_foreach_clamp_min.List(Tensor[] self, Tensor[] other) -> Tensor[]` | 同重载 · `clamp_min` |
+| 10801 | `_foreach_clamp_min.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `clamp_min_scalar_typed` |
+| 10835 | `_foreach_clamp_min.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `clamp_min_scalars_typed` |
+| 10826 | `_foreach_clamp_min_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | 同重载 · `clamp_min_` |
+| 10809 | `_foreach_clamp_min_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `clamp_min_scalar_typed_` |
+| 10843 | `_foreach_clamp_min_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `clamp_min_scalars_typed_` |
+| 11723 | `_foreach_clone(Tensor[] self, *, MemoryFormat? memory_format=None) -> Tensor[]` | 同重载 · `clone` |
+| 11741 | `_foreach_copy(Tensor[] self, Tensor[] src, bool non_blocking=False) -> Tensor[] self_out` | 同重载 · `copy` |
+| 11731 | `_foreach_copy_(Tensor(a!)[] self, Tensor[] src, bool non_blocking=False) -> ()` | 同重载 · `copy_` |
+| 11149 | `_foreach_cos(Tensor[] self) -> Tensor[]` | 同重载 · `cos` |
+| 11157 | `_foreach_cos_(Tensor(a!)[] self) -> ()` | 同重载 · `cos_` |
+| 11166 | `_foreach_cosh(Tensor[] self) -> Tensor[]` | 同重载 · `cosh` |
+| 11174 | `_foreach_cosh_(Tensor(a!)[] self) -> ()` | 同重载 · `cosh_` |
+| 10695 | `_foreach_div.List(Tensor[] self, Tensor[] other) -> Tensor[]` | 同重载 · `div` |
+| 10678 | `_foreach_div.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `div_scalar_typed` |
+| 10714 | `_foreach_div.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `div_scalars_typed` |
+| 10731 | `_foreach_div.Tensor(Tensor[] self, Tensor other) -> Tensor[]` | 同重载 · `div_tensor` |
+| 10704 | `_foreach_div_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | 同重载 · `div_` |
+| 10686 | `_foreach_div_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `div_scalar_typed_` |
+| 10722 | `_foreach_div_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `div_scalars_typed_` |
+| 10740 | `_foreach_div_.Tensor(Tensor(a!)[] self, Tensor other) -> ()` | 同重载 · `div_tensor_` |
+| 11183 | `_foreach_erf(Tensor[] self) -> Tensor[]` | 同重载 · `erf` |
+| 11191 | `_foreach_erf_(Tensor(a!)[] self) -> ()` | 同重载 · `erf_` |
+| 11200 | `_foreach_erfc(Tensor[] self) -> Tensor[]` | 同重载 · `erfc` |
+| 11208 | `_foreach_erfc_(Tensor(a!)[] self) -> ()` | 同重载 · `erfc_` |
+| 11217 | `_foreach_exp(Tensor[] self) -> Tensor[]` | 同重载 · `exp` |
+| 11225 | `_foreach_exp_(Tensor(a!)[] self) -> ()` | 同重载 · `exp_` |
+| 11234 | `_foreach_expm1(Tensor[] self) -> Tensor[]` | 同重载 · `expm1` |
+| 11242 | `_foreach_expm1_(Tensor(a!)[] self) -> ()` | 同重载 · `expm1_` |
+| 11251 | `_foreach_floor(Tensor[] self) -> Tensor[]` | 同重载 · `floor` |
+| 11259 | `_foreach_floor_(Tensor(a!)[] self) -> ()` | 同重载 · `floor_` |
+| 11268 | `_foreach_frac(Tensor[] self) -> Tensor[]` | 同重载 · `frac` |
+| 11276 | `_foreach_frac_(Tensor(a!)[] self) -> ()` | 同重载 · `frac_` |
+| 11285 | `_foreach_lerp.List(Tensor[] self, Tensor[] tensors1, Tensor[] weights) -> Tensor[]` | 同重载 · `lerp` |
+| 11302 | `_foreach_lerp.Scalar(Tensor[] self, Tensor[] tensors1, Scalar weight) -> Tensor[]` | 同重载 · `lerp_scalar_typed` |
+| 11319 | `_foreach_lerp.ScalarList(Tensor[] self, Tensor[] tensors1, Scalar[] weight) -> Tensor[]` | 同重载 · `lerp_scalars_typed` |
+| 11293 | `_foreach_lerp_.List(Tensor(a!)[] self, Tensor[] tensors1, Tensor[] weights) -> ()` | 同重载 · `lerp_` |
+| 11310 | `_foreach_lerp_.Scalar(Tensor(a!)[] self, Tensor[] tensors1, Scalar weight) -> ()` | 同重载 · `lerp_scalar_typed_` |
+| 11327 | `_foreach_lerp_.ScalarList(Tensor(a!)[] self, Tensor[] tensors1, Scalar[] weight) -> ()` | 同重载 · `lerp_scalars_typed_` |
+| 11336 | `_foreach_lgamma(Tensor[] self) -> Tensor[]` | 同重载 · `lgamma` |
+| 11344 | `_foreach_lgamma_(Tensor(a!)[] self) -> ()` | 同重载 · `lgamma_` |
+| 11353 | `_foreach_log(Tensor[] self) -> Tensor[]` | 同重载 · `log` |
+| 11370 | `_foreach_log10(Tensor[] self) -> Tensor[]` | 同重载 · `log10` |
+| 11378 | `_foreach_log10_(Tensor(a!)[] self) -> ()` | 同重载 · `log10_` |
+| 11387 | `_foreach_log1p(Tensor[] self) -> Tensor[]` | 同重载 · `log1p` |
+| 11395 | `_foreach_log1p_(Tensor(a!)[] self) -> ()` | 同重载 · `log1p_` |
+| 11404 | `_foreach_log2(Tensor[] self) -> Tensor[]` | 同重载 · `log2` |
+| 11412 | `_foreach_log2_(Tensor(a!)[] self) -> ()` | 同重载 · `log2_` |
+| 11361 | `_foreach_log_(Tensor(a!)[] self) -> ()` | 同重载 · `log_` |
+| 11421 | `_foreach_max(Tensor[] self) -> Tensor[]` | 同重载 · `max` |
+| 10872 | `_foreach_maximum.List(Tensor[] self, Tensor[] other) -> Tensor[]` | 同重载 · `maximum` |
+| 10853 | `_foreach_maximum.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `maximum_scalar_typed` |
+| 10890 | `_foreach_maximum.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `maximum_scalars_typed` |
+| 10880 | `_foreach_maximum_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | 同重载 · `maximum_` |
+| 10861 | `_foreach_maximum_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `maximum_scalar_typed_` |
+| 10898 | `_foreach_maximum_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `maximum_scalars_typed_` |
+| 10924 | `_foreach_minimum.List(Tensor[] self, Tensor[] other) -> Tensor[]` | 同重载 · `minimum` |
+| 10907 | `_foreach_minimum.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `minimum_scalar_typed` |
+| 10941 | `_foreach_minimum.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `minimum_scalars_typed` |
+| 10932 | `_foreach_minimum_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | 同重载 · `minimum_` |
+| 10915 | `_foreach_minimum_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `minimum_scalar_typed_` |
+| 10949 | `_foreach_minimum_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `minimum_scalars_typed_` |
+| 11748 | `_foreach_mm(Tensor[] self, Tensor[] mat2) -> Tensor[]` | 同重载 · `mm` |
+| 10623 | `_foreach_mul.List(Tensor[] self, Tensor[] other) -> Tensor[]` | 同重载 · `mul` |
+| 10605 | `_foreach_mul.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `mul_scalar_typed` |
+| 10642 | `_foreach_mul.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `mul_scalars_typed` |
+| 10659 | `_foreach_mul.Tensor(Tensor[] self, Tensor other) -> Tensor[]` | 同重载 · `mul_tensor` |
+| 10632 | `_foreach_mul_.List(Tensor(a!)[] self, Tensor[] other) -> ()` | 同重载 · `mul_` |
+| 10613 | `_foreach_mul_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `mul_scalar_typed_` |
+| 10650 | `_foreach_mul_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `mul_scalars_typed_` |
+| 10668 | `_foreach_mul_.Tensor(Tensor(a!)[] self, Tensor other) -> ()` | 同重载 · `mul_tensor_` |
+| 11430 | `_foreach_neg(Tensor[] self) -> Tensor[]` | 同重载 · `neg` |
+| 11438 | `_foreach_neg_(Tensor(a!)[] self) -> ()` | 同重载 · `neg_` |
+| 11447 | `_foreach_norm.Scalar(Tensor[] self, Scalar ord=2, ScalarType? dtype=None) -> Tensor[]` | 同重载 · `norm_typed` |
+| 11467 | `_foreach_pow.List(Tensor[] self, Tensor[] exponent) -> Tensor[]` | 同重载 · `pow` |
+| 11475 | `_foreach_pow.Scalar(Tensor[] self, Scalar exponent) -> Tensor[]` | 同重载 · `pow_scalar_typed` |
+| 11491 | `_foreach_pow.ScalarAndTensor(Scalar self, Tensor[] exponent) -> Tensor[]` | 同重载 · `pow_base_typed` |
+| 11483 | `_foreach_pow.ScalarList(Tensor[] self, Scalar[] exponent) -> Tensor[]` | 同重载 · `pow_scalars_typed` |
+| 11499 | `_foreach_pow_.List(Tensor(a!)[] self, Tensor[] exponent) -> ()` | 同重载 · `pow_` |
+| 11508 | `_foreach_pow_.Scalar(Tensor(a!)[] self, Scalar exponent) -> ()` | 同重载 · `pow_scalar_typed_` |
+| 11517 | `_foreach_pow_.ScalarList(Tensor(a!)[] self, Scalar[] exponent) -> ()` | 同重载 · `pow_scalars_typed_` |
+| 11458 | `_foreach_powsum.Scalar(Tensor[] self, Scalar ord=2, ScalarType? dtype=None) -> Tensor[]` | 同重载 · `powsum_typed` |
+| 11526 | `_foreach_reciprocal(Tensor[] self) -> Tensor[]` | 同重载 · `reciprocal` |
+| 11534 | `_foreach_reciprocal_(Tensor(a!)[] self) -> ()` | 同重载 · `reciprocal_` |
+| 11543 | `_foreach_round(Tensor[] self) -> Tensor[]` | 同重载 · `round` |
+| 11551 | `_foreach_round_(Tensor(a!)[] self) -> ()` | 同重载 · `round_` |
+| 11560 | `_foreach_rsqrt(Tensor[] self) -> Tensor[]` | 同重载 · `rsqrt` |
+| 11568 | `_foreach_rsqrt_(Tensor(a!)[] self) -> ()` | 同重载 · `rsqrt_` |
+| 11577 | `_foreach_sigmoid(Tensor[] self) -> Tensor[]` | 同重载 · `sigmoid` |
+| 11585 | `_foreach_sigmoid_(Tensor(a!)[] self) -> ()` | 同重载 · `sigmoid_` |
+| 11594 | `_foreach_sign(Tensor[] self) -> Tensor[]` | 同重载 · `sign` |
+| 11602 | `_foreach_sign_(Tensor(a!)[] self) -> ()` | 同重载 · `sign_` |
+| 11611 | `_foreach_sin(Tensor[] self) -> Tensor[]` | 同重载 · `sin` |
+| 11619 | `_foreach_sin_(Tensor(a!)[] self) -> ()` | 同重载 · `sin_` |
+| 11628 | `_foreach_sinh(Tensor[] self) -> Tensor[]` | 同重载 · `sinh` |
+| 11636 | `_foreach_sinh_(Tensor(a!)[] self) -> ()` | 同重载 · `sinh_` |
+| 11645 | `_foreach_sqrt(Tensor[] self) -> Tensor[]` | 同重载 · `sqrt` |
+| 11653 | `_foreach_sqrt_(Tensor(a!)[] self) -> ()` | 同重载 · `sqrt_` |
+| 10571 | `_foreach_sub.List(Tensor[] self, Tensor[] other, *, Scalar alpha=1) -> Tensor[]` | 同重载 · `sub_typed` |
+| 10554 | `_foreach_sub.Scalar(Tensor[] self, Scalar scalar) -> Tensor[]` | 同重载 · `sub_scalar_typed` |
+| 10588 | `_foreach_sub.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]` | 同重载 · `sub_scalars_typed` |
+| 10579 | `_foreach_sub_.List(Tensor(a!)[] self, Tensor[] other, *, Scalar alpha=1) -> ()` | 同重载 · `sub_typed_` |
+| 10562 | `_foreach_sub_.Scalar(Tensor(a!)[] self, Scalar scalar) -> ()` | 同重载 · `sub_scalar_typed_` |
+| 10596 | `_foreach_sub_.ScalarList(Tensor(a!)[] self, Scalar[] scalars) -> ()` | 同重载 · `sub_scalars_typed_` |
+| 11663 | `_foreach_tan(Tensor[] self) -> Tensor[]` | 同重载 · `tan` |
+| 11671 | `_foreach_tan_(Tensor(a!)[] self) -> ()` | 同重载 · `tan_` |
+| 11680 | `_foreach_tanh(Tensor[] self) -> Tensor[]` | 同重载 · `tanh` |
+| 11688 | `_foreach_tanh_(Tensor(a!)[] self) -> ()` | 同重载 · `tanh_` |
+| 11697 | `_foreach_trunc(Tensor[] self) -> Tensor[]` | 同重载 · `trunc` |
+| 11705 | `_foreach_trunc_(Tensor(a!)[] self) -> ()` | 同重载 · `trunc_` |
+| 11714 | `_foreach_zero_(Tensor(a!)[] self) -> ()` | 同重载 · `zero_` |
 | 16280 | `_fused_adagrad_(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] state_sums, Tensor(d!)[] state_steps, *, float lr, float lr_decay, float weight_decay, float eps, bool maximize, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()` |  |
 | 16288 | `_fused_adagrad_.tensor_lr(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] state_sums, Tensor[] state_steps, *, Tensor lr, float lr_decay, float weight_decay, float eps, bool maximize, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()` |  |
 | 16214 | `_fused_adam_(Tensor(a!)[] self, Tensor(b!)[] grads, Tensor(c!)[] exp_avgs, Tensor(d!)[] exp_avg_sqs, Tensor(e!)[] max_exp_avg_sqs, Tensor[] state_steps, *, float lr, float beta1, float beta2, float weight_decay, float eps, bool amsgrad, bool maximize, Tensor? grad_scale=None, Tensor? found_inf=None) -> ()` | 同重载 |
@@ -370,3 +370,88 @@
 | 14458 | `linalg_matrix_sqrth(Tensor self) -> Tensor` |  |
 | 14774 | `linalg_polar(Tensor A) -> (Tensor U, Tensor H)` |  |
 | 14779 | `linalg_polar.out(Tensor A, *, Tensor(a!) U, Tensor(b!) H) -> (Tensor(a!) U, Tensor(b!) H)` |  |
+
+## Foreach 派生重载
+
+当前 LibTorch 2.13 的 ATen 头文件声明了下面 76 条派生重载。上面的 329 条统计以 YAML 显式声明为基准，所以这里单独记录。标量重载优先列出保留标量类型的 Rust 接口。同一入口的 `f64` 便利包装也可使用。
+
+`_foreach_pow.ScalarAndTensor` 只提供函数式入口 `pow_base_typed`，`_foreach_mm` 只提供函数式入口 `mm`。当前 ATen 头文件没有这两个重载对应的 `out` 入口。
+
+| ATen 重载 | `trainkit::torch::foreach` 函数 |
+| --- | --- |
+| `_foreach_abs.out` | `abs_out` |
+| `_foreach_acos.out` | `acos_out` |
+| `_foreach_add.List_out` | `add_typed_out` |
+| `_foreach_add.ScalarList_out` | `add_scalars_typed_out` |
+| `_foreach_add.Scalar_out` | `add_scalar_typed_out` |
+| `_foreach_add.Tensor_out` | `add_tensor_typed_out` |
+| `_foreach_addcdiv.ScalarList_out` | `addcdiv_scalars_typed_out` |
+| `_foreach_addcdiv.Scalar_out` | `addcdiv_typed_out` |
+| `_foreach_addcdiv.Tensor_out` | `addcdiv_tensor_out` |
+| `_foreach_addcmul.ScalarList_out` | `addcmul_scalars_typed_out` |
+| `_foreach_addcmul.Scalar_out` | `addcmul_typed_out` |
+| `_foreach_addcmul.Tensor_out` | `addcmul_tensor_out` |
+| `_foreach_asin.out` | `asin_out` |
+| `_foreach_atan.out` | `atan_out` |
+| `_foreach_ceil.out` | `ceil_out` |
+| `_foreach_clamp_max.List_out` | `clamp_max_out` |
+| `_foreach_clamp_max.ScalarList_out` | `clamp_max_scalars_typed_out` |
+| `_foreach_clamp_max.Scalar_out` | `clamp_max_scalar_typed_out` |
+| `_foreach_clamp_min.List_out` | `clamp_min_out` |
+| `_foreach_clamp_min.ScalarList_out` | `clamp_min_scalars_typed_out` |
+| `_foreach_clamp_min.Scalar_out` | `clamp_min_scalar_typed_out` |
+| `_foreach_clone.out` | `clone_out` |
+| `_foreach_copy.out` | `copy_out` |
+| `_foreach_cos.out` | `cos_out` |
+| `_foreach_cosh.out` | `cosh_out` |
+| `_foreach_div.List_out` | `div_out` |
+| `_foreach_div.ScalarList_out` | `div_scalars_typed_out` |
+| `_foreach_div.Scalar_out` | `div_scalar_typed_out` |
+| `_foreach_div.Tensor_out` | `div_tensor_out` |
+| `_foreach_erf.out` | `erf_out` |
+| `_foreach_erfc.out` | `erfc_out` |
+| `_foreach_exp.out` | `exp_out` |
+| `_foreach_expm1.out` | `expm1_out` |
+| `_foreach_floor.out` | `floor_out` |
+| `_foreach_frac.out` | `frac_out` |
+| `_foreach_lerp.List_out` | `lerp_out` |
+| `_foreach_lerp.ScalarList_out` | `lerp_scalars_typed_out` |
+| `_foreach_lerp.Scalar_out` | `lerp_scalar_typed_out` |
+| `_foreach_lgamma.out` | `lgamma_out` |
+| `_foreach_log.out` | `log_out` |
+| `_foreach_log10.out` | `log10_out` |
+| `_foreach_log1p.out` | `log1p_out` |
+| `_foreach_log2.out` | `log2_out` |
+| `_foreach_max.out` | `max_out` |
+| `_foreach_maximum.List_out` | `maximum_out` |
+| `_foreach_maximum.ScalarList_out` | `maximum_scalars_typed_out` |
+| `_foreach_maximum.Scalar_out` | `maximum_scalar_typed_out` |
+| `_foreach_minimum.List_out` | `minimum_out` |
+| `_foreach_minimum.ScalarList_out` | `minimum_scalars_typed_out` |
+| `_foreach_minimum.Scalar_out` | `minimum_scalar_typed_out` |
+| `_foreach_mul.List_out` | `mul_out` |
+| `_foreach_mul.ScalarList_out` | `mul_scalars_typed_out` |
+| `_foreach_mul.Scalar_out` | `mul_scalar_typed_out` |
+| `_foreach_mul.Tensor_out` | `mul_tensor_out` |
+| `_foreach_neg.out` | `neg_out` |
+| `_foreach_norm.Scalar_out` | `norm_typed_out` |
+| `_foreach_pow.List_out` | `pow_out` |
+| `_foreach_pow.ScalarList_out` | `pow_scalars_typed_out` |
+| `_foreach_pow.Scalar_out` | `pow_scalar_typed_out` |
+| `_foreach_powsum.Scalar_out` | `powsum_typed_out` |
+| `_foreach_reciprocal.out` | `reciprocal_out` |
+| `_foreach_round.out` | `round_out` |
+| `_foreach_rsqrt.out` | `rsqrt_out` |
+| `_foreach_sigmoid.out` | `sigmoid_out` |
+| `_foreach_sign.out` | `sign_out` |
+| `_foreach_sin.out` | `sin_out` |
+| `_foreach_sinh.out` | `sinh_out` |
+| `_foreach_sqrt.out` | `sqrt_out` |
+| `_foreach_sub.List_out` | `sub_typed_out` |
+| `_foreach_sub.ScalarList_out` | `sub_scalars_typed_out` |
+| `_foreach_sub.Scalar_out` | `sub_scalar_typed_out` |
+| `_foreach_tan.out` | `tan_out` |
+| `_foreach_tanh.out` | `tanh_out` |
+| `_foreach_trunc.out` | `trunc_out` |
+| `_foreach_zero` | `zero` |
+| `_foreach_zero.out` | `zero_out` |

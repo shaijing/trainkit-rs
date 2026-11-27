@@ -1,4 +1,9 @@
 //! Arithmetic and elementary math.
+//!
+//! The `addcmul_tensor` and `addcdiv_tensor` variants take packed coefficients
+//! in a contiguous 1-D CPU tensor, including when the input lists are on CUDA.
+//! In `add_tensor`, `mul_tensor` and `div_tensor`, the operand is instead a
+//! single scalar tensor.
 
 use super::bridge::{Args, Op, inplace, out, out_into};
 use super::{Result, Scalar, Tensor};

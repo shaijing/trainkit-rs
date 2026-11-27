@@ -94,6 +94,23 @@ fn check_out(device: Device) -> Result<()> {
     let mut norms = [Tensor::zeros([], (Kind::Double, device))];
     norm_out(&lhs, 2.0, Some(Kind::Double), &mut norms)?;
     assert_eq!(norms[0].f_double_value(&[])?, 5.0);
+
+    let scalar_tensor = Tensor::f_full([], 2.0, (Kind::Float, device))?;
+    add_tensor_typed_out(&lhs, &scalar_tensor, Scalar::Int(3), &mut output)?;
+    assert!(alias.f_equal(&lhs[0].f_add_scalar(6.0)?)?);
+    mul_tensor_out(&lhs, &scalar_tensor, &mut output)?;
+    assert!(alias.f_equal(&lhs[0].f_mul_scalar(2.0)?)?);
+    div_tensor_out(&lhs, &scalar_tensor, &mut output)?;
+    assert!(alias.f_equal(&lhs[0].f_div_scalar(2.0)?)?);
+
+    let packed = Tensor::f_from_slice(&[2.0_f32])?;
+    addcmul_tensor_out(&lhs, &lhs, &lhs, &packed, &mut output)?;
+    let expected = lhs[0].f_add(&lhs[0].f_square()?.f_mul_scalar(2.0)?)?;
+    assert!(alias.f_equal(&expected)?);
+    addcdiv_tensor_out(&lhs, &lhs, &lhs, &packed, &mut output)?;
+    assert!(alias.f_equal(&lhs[0].f_add_scalar(2.0)?)?);
+    let empty_coefficients = Tensor::f_empty([0], (Kind::Float, Device::Cpu))?;
+    assert!(addcdiv_tensor_out(&lhs, &lhs, &lhs, &empty_coefficients, &mut output).is_err());
     Ok(())
 }
 
