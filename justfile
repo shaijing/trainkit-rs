@@ -34,3 +34,14 @@ run-oxide example *args:
         export LD_PRELOAD="$torch_preload"
     fi
     exec "target/release/examples/$example" "$@"
+
+# Generate the C++ compilation database for clice.
+compile-commands:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export PATH="$PWD/.venv/bin:$PATH"
+    mkdir -p target
+    database="$(mktemp "$PWD/target/.compile_commands.XXXXXX")"
+    trap 'rm -f "$database"' EXIT
+    TRAINKIT_COMPILE_COMMANDS="$database" cargo check --lib
+    mv -f "$database" target/compile_commands.json

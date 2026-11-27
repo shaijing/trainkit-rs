@@ -1,4 +1,6 @@
-use std::{env, path::PathBuf};
+use std::{env, fs, path::PathBuf, sync::Arc};
+
+use cc::compile_commands::{CompileCommandCollector, json_compilation_database};
 
 fn main() {
     let foreach_api = "cpp/torch/foreach/bridge.cpp";
@@ -10,8 +12,10 @@ fn main() {
     println!("cargo:rerun-if-changed={flash_bridge}");
     println!("cargo:rerun-if-env-changed=LIBTORCH");
     println!("cargo:rerun-if-env-changed=LIBTORCH_CXX11_ABI");
+    println!("cargo:rerun-if-env-changed=TRAINKIT_COMPILE_COMMANDS");
     let include = PathBuf::from(env::var_os("LIBTORCH").expect("set LIBTORCH")).join("include");
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .std("c++20")
         .flag("-isystem")
@@ -25,6 +29,15 @@ fn main() {
         )
         .file(autocast_source)
         .file(foreach_api)
-        .file(flash_bridge)
-        .compile("can_autocast");
+        .file(flash_bridge);
+
+    if let Some(path) = env::var_os("TRAINKIT_COMPILE_COMMANDS") {
+        let (collector, commands) = CompileCommandCollector::new();
+        build.message_logger(Some(Arc::new(collector)));
+        build.compile("can_autocast");
+        fs::write(path, json_compilation_database(commands).to_string())
+            .expect("write the C++ compilation database");
+    } else {
+        build.compile("can_autocast");
+    }
 }

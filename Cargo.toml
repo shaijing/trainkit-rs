@@ -22,4 +22,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["chrono"] }
 
 [build-dependencies]
-cc = "1"
+cc = { version = "1.11.3", features = ["compile-commands"] }
